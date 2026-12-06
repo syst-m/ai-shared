@@ -19,8 +19,11 @@ spec:
     metadata:
       labels:
         app: pv-sentinel
-      # Primary scrape path: Prometheus kubernetes_sd with role: pod picks these
-      # up, giving one target per node rather than one load-balanced endpoint.
+      # Scrape annotations for a plain kubernetes_sd (role: pod) config. On this
+      # cluster the operator-native path is k8s-manifests/podmonitor.yaml, which
+      # is what actually collects these metrics — the annotations are kept because
+      # they cost nothing and they are the only scrape route on a cluster without
+      # prometheus-operator.
       annotations:
         prometheus.io/scrape: "true"
         prometheus.io/port: "8080"
@@ -35,7 +38,11 @@ spec:
       - operator: Exists
       containers:
       - name: sentinel
-        image: 10.10.111.134:5000/pv-sentinel:v0.1.0
+        # v0.2.0 = sha256:67df4fb4ffdc73aff82a92e298cc3a03f33a30602275c44fbb302ec745b04e6a.
+        # First image built from HEAD, so the first that contains the resize
+        # detector: the deployed v0.1.0 was built ~14h before that commit landed
+        # and logged no `resize` line at all, which is how the gap was caught.
+        image: 10.10.111.134:5000/pv-sentinel:v0.2.0
         imagePullPolicy: IfNotPresent
         ports:
         - name: metrics
@@ -48,24 +55,45 @@ spec:
           valueFrom:
             fieldRef:
               fieldPath: spec.nodeName
-        # Ships in report mode: detect and expose, delete nothing. Flipped to
-        # remediate once the report is reviewed against the known-good state.
-        #
         # MODE is the default for every detector; the two below override it per
         # detector, because deleting a pod and rescanning an iSCSI session are not
-        # the same kind of action. Setting them explicitly here — to the same
-        # value MODE already has — is what makes the split visible in the manifest
-        # instead of implicit in the code.
+        # the same kind of action.
+        #
+        # MODE stays `report` deliberately even though the mount detector below is
+        # armed: flipping MODE itself to `remediate` would arm the resize detector
+        # too, and that path has not been reviewed. Arming one detector without the
+        # other is the case the per-detector overrides exist for — with a global
+        # MODE alone this single keystroke would have enabled two classes of action
+        # on the strength of a review that only covered one of them.
         - name: MODE
           value: "report"
+        # report → remediate, after the report was reviewed against the cluster.
+        # The review: 9 of the cluster's 12 CSI volumes were read-only across all
+        # five nodes, and the sentinel had named every one of them on each 300s scan
+        # for 20 days while doing nothing — report mode was the only thing between a
+        # correct detection and an unreviewed deletion, which is exactly what report
+        # mode is for. All 9 were then deleted by hand: all 9 came back writable, and
+        # the per-node counts matched an independent write-test of every mount on all
+        # five nodes, so there were no false positives to discount. The strongest
+        # signal is open-webui-pg-2, which had restarted 366 times in 20 days on an
+        # unwritable data directory and came back Running with 0 restarts.
         - name: MODE_RO_MOUNT
-          value: "report"
-        # The resize fix is `iscsiadm --mode session --rescan`, and the current
-        # image has no iscsiadm (see Dockerfile: it installs ca-certificates
-        # only). Until the image gains the binary, remediate here would report
-        # `failed` with ErrNoISCSIADM on every stuck volume — correct, but not
-        # useful. Keep it in report and flip it in the same change that adds the
-        # package to the image.
+          value: "remediate"
+        # The resize fix is `iscsiadm --mode session --rescan`. v0.1.0 could never
+        # have run it — that image had no iscsiadm, so remediate here could only
+        # report `failed` with ErrNoISCSIADM. v0.2.0 installs open-iscsi for amd64
+        # and the binary is present at /usr/sbin/iscsiadm 2.1.9 (the exact path
+        # ISCSIADM_PATH below names), so report is now a choice rather than a
+        # consequence. It stays report because the two detectors are not equally
+        # reviewed: the mount detector has 9 verified remediations behind it, this
+        # one has never rescanned, and its only candidate in this cluster is
+        # freeidp-pg-2 (10Gi requested, 5Gi actual). Detection itself now runs on
+        # all five nodes, which it did not before: the ClusterRole had to grow the
+        # persistentvolumeclaims rule, a line the manifest carried for two weeks
+        # without the cluster ever applying it (README: the RBAC drift). The
+        # detector is now able to ask, so `report` here is a decision rather than
+        # a symptom. One observed dry-run that agrees with `kubectl get pvc` is the
+        # review that flips it.
         - name: MODE_RESIZE
           value: "report"
         - name: ISCSIADM_PATH
