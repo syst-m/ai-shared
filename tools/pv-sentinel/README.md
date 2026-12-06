@@ -49,13 +49,18 @@ every in-flight resize as a problem is noise, and a gap that has survived ten
 minutes is a real one.
 
 The clock that decides "survived" is per-process: `Detector.first` is an in-memory
-map of when *this process* first saw each gap, pruned when a claim disappears. A
-restart therefore restarts the timer, and a volume that has been stuck for a week
-reads `growing` for ten minutes after every redeploy. Observed directly — the first
-v0.2.0 tick on `um760-1` reported `growing=1` for `freeidp-pg-2`, six minutes into
-that process's life, though the claim has been stuck since November. `stuck=0` on a
-young pod is not evidence of a healthy cluster, and anyone reading these metrics
-after a deploy has to wait out the threshold before believing a zero.
+map of when *this process* first saw each gap, stamped by `ClassifyAll` on first
+sight and never rewritten while the gap persists. A restart therefore restarts the
+timer, so a volume that has been stuck for a week reads `growing` until the new
+process has watched it for the full threshold. Observed end to end on `um760-1`:
+the first successful v0.2.0 resize scan at 01:10:35 logged `growing=1` for
+`freeidp-pg-2` — correct, that is the second its clock started, and the PVC does
+read `10Gi` requested against `5Gi` capacity — and the claim became `stuck=1` at
+the 01:25:35 scan, not the 01:20:35 one. The threshold is `10m` and the scan
+interval is `300s`, so the measured age crosses the boundary between two ticks and
+the first scan unambiguously past it is the one that reports it. Detection latency
+after a deploy is therefore 10–15 minutes, and `stuck=0` on a young pod is not
+evidence of a healthy cluster.
 
 The case this models is `freeidp-pg-2` on node `um760-1`, expanded 5Gi→10Gi and
 parked there: `spec.resources.requests: 10Gi` against `status.capacity: 5Gi`, with
