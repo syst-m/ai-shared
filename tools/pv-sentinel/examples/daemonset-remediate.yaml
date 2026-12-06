@@ -52,7 +52,12 @@ spec:
         # only in images built from the Dockerfile at this commit or later. An
         # older image sets MODE_RESIZE=remediate and still returns
         # ErrNoISCSIADM on every stuck volume — a correct answer, but not a fix.
-        image: 10.10.111.134:5000/pv-sentinel:v0.1.0
+        # v0.1.0, the tag this example shipped with, is one of those images: the
+        # example demonstrated a remediation its own image could not perform.
+        # v0.2.0 (sha256:67df4fb4ffdc73aff82a92e298cc3a03f33a30602275c44fbb302ec745b04e6a)
+        # is the first build that carries the binary on amd64, so the example now
+        # pins it — the same tag the canonical manifest runs.
+        image: 10.10.111.134:5000/pv-sentinel:v0.2.0
         imagePullPolicy: IfNotPresent
         ports:
         - name: metrics

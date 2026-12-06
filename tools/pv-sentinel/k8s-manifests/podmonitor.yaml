@@ -1,0 +1,47 @@
+# Prometheus Operator scrape config for the DaemonSet.
+#
+# Why this file exists: the operator's Prometheus CR in `monitoring` sets
+#   spec.podMonitorSelector: {matchLabels: {release: prom-operator}}
+#   spec.podMonitorNamespaceSelector: {}          # empty = every namespace
+# so a PodMonitor is only discovered if it carries `release: prom-operator` —
+# and only that. A PodMonitor with any other label set is created, reports no
+# error, and scrapes nothing: the selector mismatch is invisible in the CR's own
+# status and shows up as "no target" weeks later. Both PodMonitors that do work
+# in this cluster (freeidp/freeidp, ai-api-gateway/rev-proxy-direct) carry
+# exactly that label, which is the evidence the label set is copied from rather
+# than guessed at.
+#
+# The namespace is load-bearing too: a PodMonitor selects pods in *its own*
+# namespace, so this has to sit in kube-system next to the DaemonSet, not in
+# `monitoring` alongside the other monitoring objects.
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: pv-sentinel
+  namespace: kube-system
+  labels:
+    app: pv-sentinel
+    # The label the Prometheus CR selects on. Renaming `app` is cosmetic;
+    # renaming or dropping this one silently stops collection.
+    release: prom-operator
+spec:
+  # Matches the DaemonSet's pod template labels. Not the Service's — that is
+  # what a ServiceMonitor would use, and it would collapse five per-node
+  # target sets into one endpoints list.
+  selector:
+    matchLabels:
+      app: pv-sentinel
+  podMetricsEndpoints:
+  # No `name:` here. This operator's CRD rejects it under strict decoding
+  # (`unknown field "spec.podMetricsEndpoints[0].name"`), which is why the value is
+  # a bare `port:` — `port` may be a name or a number, and naming the container
+  # port is what the DaemonSet's `ports[].name` is for.
+  - port: metrics          # by name, so it tracks the containerPort if it moves
+    path: /metrics
+    # The scan loop runs every 300s (INTERVAL). Scraping faster than that
+    # re-reads identical gauges; 60s is fast enough that a missed scan shows up
+    # as a stale pv_sentinel_last_scan_timestamp_seconds within a minute rather
+    # than hiding until the next cycle.
+    interval: 60s
+    scrapeTimeout: 10s
+    honorLabels: false

@@ -48,6 +48,15 @@ resize that is genuinely progressing resolves in seconds to minutes, so reportin
 every in-flight resize as a problem is noise, and a gap that has survived ten
 minutes is a real one.
 
+The clock that decides "survived" is per-process: `Detector.first` is an in-memory
+map of when *this process* first saw each gap, pruned when a claim disappears. A
+restart therefore restarts the timer, and a volume that has been stuck for a week
+reads `growing` for ten minutes after every redeploy. Observed directly — the first
+v0.2.0 tick on `um760-1` reported `growing=1` for `freeidp-pg-2`, six minutes into
+that process's life, though the claim has been stuck since November. `stuck=0` on a
+young pod is not evidence of a healthy cluster, and anyone reading these metrics
+after a deploy has to wait out the threshold before believing a zero.
+
 The case this models is `freeidp-pg-2` on node `um760-1`, expanded 5Gi→10Gi and
 parked there: `spec.resources.requests: 10Gi` against `status.capacity: 5Gi`, with
 `Resizing=True` and `Unused=False/PodUsingPVC` on the claim, a VolumeAttachment
@@ -79,6 +88,30 @@ case above the volume is attached but *not mounted* (no sandbox exists), so
 `/proc/mounts`, which is what the first detector reads, would not show it at all.
 The attachment says the volume is on this node; only the PVC says what state the
 expansion is in. Hence the RBAC addition: `persistentvolumeclaims` `get,list`.
+
+That rule is the part of the change that got missed. The live ClusterRole carried
+four rules for two weeks after the commit that added the fifth: the image was
+rebuilt from HEAD while `rbac.yaml` was never re-applied, and nothing failed,
+because the v0.1.0 binary never issued the call that needed the permission.
+v0.2.0's first scan answered immediately —
+
+```
+level=WARN msg="resize detection unavailable"
+error="resize detection needs persistent volume claims: failed to list persistent
+volume claims: persistentvolumeclaims is forbidden: User
+\"system:serviceaccount:kube-system:pv-sentinel\" cannot list resource
+\"persistentvolumeclaims\" in API group \"\" at the cluster scope"
+```
+
+Applying the manifest took `auth can-i list persistentvolumeclaims` from `no` to
+`yes`, and the next tick on `dmaf5-1` logged `resize scan complete … current=3`;
+that node's mount-detector count is also 3, which is the cross-check that the
+detector is enumerating claims rather than silently finding none. The failure mode
+is worth naming for whoever audits this later: the error is logged at `WARN`, not
+returned, so a pod that cannot see a single PVC still reports
+`healthy=3 read_only=0`, its liveness probe stays green, and
+`pv_sentinel_resize_last_scan_timestamp_seconds` sits at 0 forever. The mount
+detector's numbers look entirely normal while the second detector never runs.
 
 The fix is `iscsiadm --mode session --rescan`, which makes the initiator re-read
 the LUN size so the pending mount and resize can complete. It is batched: one
@@ -140,17 +173,20 @@ backward compatible *and* separable: today's manifest behaves identically, and
 `MODE=report` with `MODE_RESIZE=remediate` gives a week of rescans-only observation
 before the global flip.
 
-Argue from the next flip, not from today: the cluster runs `MODE=report`, so nothing
-is auto-remediating and every choice here is currently zero-risk. The choice that
-matters is what happens the day someone flips MODE to `remediate` — with (a) that
-single keystroke silently enables a second class of action they may not have
-reviewed; with (c) the two flips are independent, and each can be reviewed on its
-own merits.
+Argue from the next flip, not from today: with (a) a single keystroke silently
+enables a second class of action the operator may not have reviewed; with (c) the
+two flips are independent, and each can be reviewed on its own merits.
 
-The manifest sets both overrides explicitly, to the same value `MODE` already has.
-That redundancy is deliberate: it makes the split visible in the deployed YAML
-instead of implicit in the code, so reading the DaemonSet tells you what each
-detector would do.
+The cluster now runs exactly the split the table predicts — `MODE=report`,
+`MODE_RO_MOUNT=remediate`, `MODE_RESIZE=report` — which is (c) used for the purpose
+it was chosen for. The mount detector was armed on the strength of a review that
+covered pod deletion only, and arming it did not silently arm the iSCSI rescan with
+it. Under option (a) the same change would have enabled both.
+
+The manifest sets both overrides explicitly rather than letting them inherit, so
+reading the DaemonSet says what each detector does — and now that
+`MODE_RO_MOUNT` differs from `MODE`, inheriting would have hidden the one setting
+that matters.
 
 ## Configuration
 
@@ -265,12 +301,31 @@ only stuck claims get a series, so `state` could only ever hold one value —
 cardinality for nothing. The breakdown across `current`/`growing`/`shrunk` lives in
 the log line and in `stuck_expansions`, not in labels.
 
+### How these get scraped
+
+`k8s-manifests/podmonitor.yaml`. The `monitoring` namespace's Prometheus CR selects
+with `spec.podMonitorSelector: {matchLabels: {release: prom-operator}}`, so the
+PodMonitor carries `release: prom-operator` and nothing else would do. A PodMonitor
+with any other label set is accepted by the API, reports no error, and scrapes
+nothing — the mismatch never appears in the CR's status, so it surfaces weeks later
+as "no target". The label set is copied from the two PodMonitors that do work here
+(`freeidp/freeidp`, `ai-api-gateway/rev-proxy-direct`) rather than guessed at.
+
+It sits in `kube-system`, not in `monitoring`: a PodMonitor selects pods in *its own*
+namespace, and `podMonitorNamespaceSelector` is `{}` (all namespaces), so the only
+correct home is next to the DaemonSet. The 60s scrape interval is deliberately not
+matched to the 300s scan loop — scraping faster than the scan re-reads identical
+gauges, and 60s is what makes a missed scan visible as a stale
+`pv_sentinel_last_scan_timestamp_seconds` within a minute instead of hiding until
+the next cycle.
+
 ## Deploy
 
 ```
 kubectl apply -f k8s-manifests/rbac.yaml
 kubectl apply -f k8s-manifests/daemonset.yaml
 kubectl apply -f k8s-manifests/service.yaml
+kubectl apply -f k8s-manifests/podmonitor.yaml
 ```
 
 The image is built for `linux/amd64`; the build host is arm64, so a plain
@@ -299,9 +354,21 @@ The cluster is amd64, so every node that needs the fix gets the binary; on arm64
 is simply absent and the remediation returns `ErrNoISCSIADM` rather than pretending
 it ran. The alternative — swapping to a fat base image that ships iSCSI tooling —
 would trade a 3MB layer for a ~80MB one to solve a problem that only exists on one
-architecture. **The image has not been rebuilt or pushed**; the manifest keeps
-`MODE_RESIZE: "report"` and the flip belongs in the same change that ships the new
-image.
+architecture.
+
+**`v0.2.0` is the build that carries it** — `sha256:67df4fb4ffdc73aff82a92e298cc3a03f33a30602275c44fbb302ec745b04e6a`,
+built `--platform=linux/amd64` and pushed to the lab registry, where `iscsiadm
+2.1.9` was confirmed at `/usr/sbin/iscsiadm` by running the image rather than by
+trusting the Dockerfile. The previously deployed `v0.1.0` predates the resize
+detector outright: it was built ~14h before that commit landed, which is why its
+pods emit `scan complete` and never a `resize scan complete` line — the absence of
+that log line is how the stale image was identified in the first place.
+
+`MODE_RESIZE` stays `report` in this change, but for a different reason than the
+missing binary used to be. The mount detector now has nine verified remediations
+behind it; the resize path has never executed, and its only candidate in this
+cluster is `freeidp-pg-2` (10Gi requested, 5Gi actual). One observed dry run that
+agrees with `kubectl get pvc` is the review that flips it.
 
 ## Tests
 
