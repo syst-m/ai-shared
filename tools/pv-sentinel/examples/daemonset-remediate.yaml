@@ -124,6 +124,17 @@ spec:
         - name: kubelet
           mountPath: /var/lib/kubelet
           mountPropagation: HostToContainer
+        # The resize fix's input. iscsiadm reads the host's node DB, not the
+        # near-empty copy baked into the image, so without this mount the rescan
+        # that MODE_RESIZE=remediate arms above finds "No active sessions" on a
+        # node that has four. k8s-manifests/daemonset.yaml carries the full note.
+        - name: iscsi-db
+          mountPath: /var/lib/iscsi
+          readOnly: true
+        # iscsiadm's config file, where node_dir points at the database above.
+        - name: iscsi-config
+          mountPath: /etc/iscsi
+          readOnly: true
         livenessProbe:
           httpGet:
             path: /healthz
@@ -151,3 +162,14 @@ spec:
         hostPath:
           path: /var/lib/kubelet
           type: Directory
+      # DirectoryOrCreate, so a node with no iSCSI still schedules the pod instead
+      # of stranding it in ContainerCreating and taking the mount detector down
+      # with it.
+      - name: iscsi-db
+        hostPath:
+          path: /var/lib/iscsi
+          type: DirectoryOrCreate
+      - name: iscsi-config
+        hostPath:
+          path: /etc/iscsi
+          type: DirectoryOrCreate
