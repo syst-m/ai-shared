@@ -116,13 +116,31 @@ spec:
           runAsGroup: 0
           allowPrivilegeEscalation: false
         volumeMounts:
-        # /var/lib/kubelet only, not all of /. HostToContainer is what makes
-        # kubelet's later mounts of new CSI volumes visible inside this
-        # container; without it the pod sees only what was mounted before it
-        # started.
+        # Three host paths, each named on purpose rather than mounting all of /.
+        # HostToContainer is what makes kubelet's later mounts of new CSI volumes
+        # visible inside this container; without it the pod sees only what was
+        # mounted before it started.
         - name: kubelet
           mountPath: /var/lib/kubelet
           mountPropagation: HostToContainer
+        # The iSCSI node DB. iscsiadm builds its target/session list from the
+        # host's /var/lib/iscsi, and the image's own open-iscsi package ships a
+        # near-empty copy of it (ifaces only), so without this mount the container
+        # reads its image-baked copy and answers `No active sessions` on a node
+        # that has four — confirmed by running the same command in this pod and in
+        # the CSI node pod, which does mount the host path. That made
+        # MODE_RESIZE=remediate a no-op: the rescan it would have run had nothing
+        # to rescan. Read-only because the sentinel queries the DB and never logs
+        # in to a target, so it has no registration of its own to write.
+        - name: iscsi-db
+          mountPath: /var/lib/iscsi
+          readOnly: true
+        # iscsiadm's config file, which is where node_dir — the path above — is
+        # configured. Mounting the host's copy means the binary on this image is
+        # pointed at the host's database instead of the one baked into the image.
+        - name: iscsi-config
+          mountPath: /etc/iscsi
+          readOnly: true
         livenessProbe:
           httpGet:
             path: /healthz
@@ -150,3 +168,16 @@ spec:
         hostPath:
           path: /var/lib/kubelet
           type: Directory
+      # DirectoryOrCreate, not Directory. This pod tolerates every node, and a
+      # node with no iSCSI has no /var/lib/iscsi to mount: with `type: Directory`
+      # it would sit in ContainerCreating on that node and take the mount detector
+      # down with it, trading a working detector for one that can now also run.
+      # DirectoryOrCreate gives the empty directory the image already had.
+      - name: iscsi-db
+        hostPath:
+          path: /var/lib/iscsi
+          type: DirectoryOrCreate
+      - name: iscsi-config
+        hostPath:
+          path: /etc/iscsi
+          type: DirectoryOrCreate

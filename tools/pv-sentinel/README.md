@@ -33,8 +33,13 @@ genuinely read-write. That is what this service automates.
 This replaces `pv-doctor`, an ad-hoc sleep-loop pod with `e2fsprogs` installed at
 runtime during the v0.8.15 recovery — a shell we happened to be inside rather than
 a service. pv-doctor mounted all of `/` and ran `privileged: true`; this mounts
-`/var/lib/kubelet` with `mountPropagation: HostToContainer` and runs as uid 0
-with no added capabilities, which is the narrowest grant that still works.
+three host paths — `/var/lib/kubelet` (with `mountPropagation: HostToContainer`),
+`/var/lib/iscsi` and `/etc/iscsi`, the last two read-only — and runs as uid 0 with
+no added capabilities, which is the narrowest grant that still works. Each detector
+gets exactly the filesystem it needs to answer its question: the kubelet directory
+is the mount detector's whole input, and the two iSCSI paths are the resize
+detector's, because `iscsiadm` reads the *host's* node database rather than the one
+shipped in the image (see *The image and `iscsiadm`*).
 
 ## Stuck volume expansions
 
@@ -369,6 +374,18 @@ detector outright: it was built ~14h before that commit landed, which is why its
 pods emit `scan complete` and never a `resize scan complete` line — the absence of
 that log line is how the stale image was identified in the first place.
 
+**The binary being in the image was not enough.** `iscsiadm` reads the host's node
+database at `/var/lib/iscsi` — the directory its `/etc/iscsi/iscsi.conf` names as
+`node_dir` — and Alpine's `open-iscsi` package ships a near-empty copy of it
+(`ifaces` only). The container therefore read its own copy and answered `No active
+sessions` on a node that has four, which made `MODE_RESIZE=remediate` a rescan of
+nothing. The same command run from the `storage/iscsi-democratic-csi-node` pod,
+which does mount the host path, listed all four sessions. The manifest now mounts
+the host's `/var/lib/iscsi` and `/etc/iscsi` read-only, and
+`cmd/sentinel/manifest_test.go` pins every host path the container must have, so
+the next mount that goes missing is a failing test rather than a detector that
+quietly does nothing.
+
 `MODE_RESIZE` stays `report` in this change, but for a different reason than the
 missing binary used to be. The mount detector now has nine verified remediations
 behind it; the resize path has never executed, and its only candidate in this
@@ -396,3 +413,12 @@ tests assert the exact argv (`--mode session --rescan`) and drive the
 `ErrNoISCSIADM` and non-zero-exit paths without a binary present. The real
 `defaultExec` is covered too, by execing `/bin/true` and by pointing at a path that
 does not exist.
+
+`cmd/sentinel/manifest_test.go` covers the manifests themselves. It walks the repo,
+decodes every `DaemonSet` it finds into `k8s.io/api/apps/v1`, and asserts the
+container mounts every path in one required-host-paths table — then checks that
+every `volumeMounts` entry names a declared volume and that the two agree on the
+path. That last pair is what catches a half-finished hostPath change, where the
+mount lands and the volume does not, and it is the reason the iSCSI mount regression
+above cannot come back unnoticed. Decoding rather than grepping means a manifest
+that is not valid Kubernetes fails here too, before it ever reaches `kubectl apply`.
