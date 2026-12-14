@@ -77,6 +77,42 @@ Internals that matter:
 ```
 Reading order: **Physical first** (what ran), then compare to **Optimized** (what was planned) — divergence = AQE (Ch. 5). The `ShuffleQueryStage N` lines are AQE-materialized shuffles; their presence means the plan was re-planned. `Row`s counts on each operator are the SQLMetrics (Ch. 10's per-query metrics). `df.explain(mode="FORMATTED")` (3.4+) gives a compact tree; `mode="COST"` shows CBO estimates.
 
+## Hands-on
+
+**Force each join implementation and read the plan node** (the fastest way to learn the three operators' signatures):
+
+```sql
+-- broadcast (SHJ): no SortMerge, no shuffle of the probe side
+EXPLAIN FORMATTED
+SELECT /*+ BROADCAST(dim) */ f.k, d.v
+FROM fact f JOIN dim ON f.k = dim.k;
+-- (1) BroadcastHashJoin [k], Inner, BuildRight            <- no Exchange under it
+-- (2) *- FileScan parquet spark_catalog.default.f[...]    <- the scan's dataFilters now include f.k IS NOT NULL
+-- (3) *- BroadcastExchange HashedRelationBroadcastMode    <- the build side materialized once
+
+-- sort-merge (SMJ): the two Exchanges are the shuffles (Ch 4)
+EXPLAIN FORMATTED
+SELECT /*+ MERGE(f, dim) */ f.k, d.v FROM fact f JOIN dim ON f.k = dim.k;
+-- (1) SortMergeJoin [k], Inner
+-- (2) +- *(1) Sort [k ASC], Exchange hashpartitioning(k, 200)   <- probe side shuffled
+-- (3) +- *(2) Sort [k ASC], Exchange hashpartitioning(k, 200)   <- build side shuffled
+
+-- sort-merge with a hint that costs more than it saves:
+EXPLAIN FORMATTED SELECT /*+ MERGE(big_a, big_b) */ ... -- forces SMJ where AQE would pick SHJ
+```
+
+Reading `EXPLAIN FORMATTED` vs `EXPLAIN`: FORMATTED gives the numbered operator tree (the shape above); plain `EXPLAIN` gives the string plan. The UI's SQL tab renders the same tree the CLI prints — both come from `QueryExecution` (Ch 1).
+
+**Codegen on/off, same query:**
+
+```sql
+SET spark.sql.codegen.wholeStage=true;   -- default; operators fused into one Java method per stage
+EXPLAIN EXTENDED SELECT ...              -- physical plan gains *(n) prefixes = WholeStageCodegenExec
+SET spark.sql.codegen.wholeStage=false;  -- volcano-style interpretation; *(n) prefixes vanish
+```
+
+On a CPU-heavy aggregation the `false` run is typically 2–5x slower — that gap *is* the codegen chapter's thesis, measurable in 30 seconds.
+
 ## Self-check
 1. A query on a Hive-partitioned table filters `WHERE dt='2026-12-01'` but reads all files. Name the two checks. *(`PartitionFilters` in EXPLAIN (static pruning), then `PushedFilters` (predicate pushdown — a cast/UDF on dt blocks it).)*
 2. Why does a broadcast join cost *driver* memory and *every executor's* memory? *(The small side is collected to the driver then broadcast as a broadcast var to all executors — Ch. 2/6.2.)*

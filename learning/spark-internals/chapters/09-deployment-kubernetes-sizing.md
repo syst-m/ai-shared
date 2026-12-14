@@ -51,6 +51,39 @@ The platform sets fleet policy via `spark-defaults.conf`/pod templates; users ov
 7. **Event log + history server** (Ch. 10) — non-optional for a platform.
 8. **GC/JVM flags:** fleet-wide `spark.executor.extraJavaOptions` (Ch. 7.4), the 4.x `--add-opens` table.
 
+## Hands-on
+
+**Pod template + submit** (9.2) — the pair a platform team ships per app profile:
+
+```yaml
+# exec-template.yaml
+apiVersion: v1
+kind: Pod
+spec:
+  containers:
+    - name: spark-kubernetes-executor        # exact name required (9.2)
+      resources:
+        requests: {cpu: "2", memory: 8Gi}    # matches --executor-cores 2 --executor-memory 8g
+        limits:   {cpu: "4", memory: 9216Mi} # 8g + 10% overhead — the pod must fit the whole budget
+  nodeSelector: {workload: spark}
+  tolerations: [{key: spark, operator: Exists}]
+```
+
+```bash
+spark-submit --master k8s://https://k8s.acme.com:6443 --deploy-mode cluster \
+  --conf spark.kubernetes.container.image.digest=sha256:... \   # pin digests, not tags (9.4)
+  --conf spark.kubernetes.driver.podTemplateFile=driver-template.yaml \
+  --conf spark.kubernetes.executor.podTemplateFile=exec-template.yaml \
+  --conf spark.kubernetes.executor.deleteOnTermination=true \
+  --conf spark.dynamicAllocation.enabled=true \
+  --conf spark.dynamicAllocation.minExecutors=2 \
+  --conf spark.dynamicAllocation.maxExecutors=50 \
+  --conf spark.shuffle.service.enabled=true \                    # DA on K8s needs ESS (or liquid shuffles, 4.1+)
+  local:///opt/spark/jobs/app.jar
+```
+
+**The DA↔shuffle check** (9.3): `spark.dynamicAllocation.enabled=true` with `spark.shuffle.service.enabled=false` on 3.5 = executors reaped while their shuffle output is still needed = fetch failures (Ch 4.4). On 4.1+ with Liquid Shuffles the coupling disappears — shuffle state lives in storage, not on executor pods.
+
 ## Self-check
 1. Why can't an executor with live shuffle data be released by DA in 3.x, and what two things fix it? *(Its shuffle blocks must survive until consumers fetch them; ESS (3.x) or Liquid Shuffles (4.x) decouple data from executor.)*
 2. Executor pods show CPU throttling at 40% utilization. The template sets requests=2, limits=4. Fix? *(Set limits=requests (or remove limit) — CFS throttling from limit>request; Ch. 9.2.)*

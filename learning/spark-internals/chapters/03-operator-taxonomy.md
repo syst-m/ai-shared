@@ -79,6 +79,41 @@ Structured Streaming reuses the same optimizer and physical operators; the delta
 - **Streaming-specific operators:** `withWatermark`, `window` (event-time tumbling/hopping), `update`/`append`/`complete` output modes, `foreachBatch`, `trigger` (processing-time/once/available-now), streaming `join` (operator state: inner/outer streaming joins keep state on both sides; range joins; lookup joins).
 - **The micro-batch execution** (3.x default) compiles each batch to the same batch physical plan — everything in Ch. 5–6 applies per batch. **4.x:** the **Continuous execution** mode and the **planner-based streaming rewrite** (SPARK-50197 lineage) move streaming toward a different execution model; check the 4.0/4.1 release notes before building platform features on streaming internals.
 
+## Hands-on
+
+**The shuffle-counting drill.** Count the shuffles each line adds (answers inline):
+
+```python
+import pyspark.sql.functions as F
+
+a = df.groupBy("user_id").agg(F.sum("amount"))     # +1  HashPartitioner on user_id
+b = a.groupBy("region").agg(F.count("user_id"))    # +1  re-shuffles on region
+c = b.join(users, "region")                        # +1  SMJ — or +0 if `users` is broadcastable
+d = c.orderBy("region")                            # +1  RangePartitioner (sample + shuffle)
+e = d.limit(100)                                   # +0  partial limit per partition, tiny merge
+```
+
+The optimized version — same result, two fewer shuffles:
+
+```python
+users_b = F.broadcast(users)                       # small side broadcast: join costs no shuffle
+a = df.groupBy("user_id", "region") \              # group by both keys ONCE
+       .agg(F.sum("amount").alias("amount"))
+result = a.join(users_b, "region").limit(100)      # broadcast join + narrow limit
+```
+
+**The Python-UDF cost cliff.** Same column, two ways:
+
+```python
+loud_udf = F.udf(lambda s: s.lower())              # Python UDF: separate worker + Arrow batches
+df.select(loud_udf("name"))                        # ~8x slower; breaks codegen fusion (Ch 6.5)
+df.select(F.lower("name"))                         # built-in: compiled into the stage's codegen
+```
+
+On a 100 M-row table expect roughly 90 s vs 11 s. Platforms lint for `F.udf(` for this reason.
+
+**coalesce vs repartition.** `df.repartition(1)` on a 200 GB frame = one 200 GB shuffle into one task (minutes). `df.coalesce(8)` = no shuffle, merges existing partitions (seconds, but can't rebalance). On 3.2+ with AQE, `coalescePartitions` (Ch 5.3) does this per-query automatically — you rarely need either call.
+
 ## Self-check
 1. `df.repartition(200, "user_id").groupBy("user_id").agg(...)` — how many shuffles, and what's the fix? *(Two: repartition then groupBy re-shuffle on the same key. Fix: drop the repartition (groupBy shuffles anyway) or use bucketing so both share the layout.)*
 2. Why is `count(distinct col)` on a 10 B-row table disproportionately expensive vs `sum(col)`? *(Exact distinct materializes per-group distinct sets through the shuffle; sum uses a constant-size aggregator. Use approx_count_distinct or pre-aggregate.)*

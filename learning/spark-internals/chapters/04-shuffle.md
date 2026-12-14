@@ -82,6 +82,31 @@ The 3.x design's structural weakness: shuffle data lives on the *executor that c
 - **Fetch-failed storms:** node churn + executor-local shuffle. Fixes: ESS (3.x), liquid shuffles (4.x), reduce preemption (Ch. 9).
 - **Small-file explosion post-shuffle:** 200 partitions × 50 stages = 10k shuffle files per app; AQE's `coalescePartitions` and liquid shuffles both attack this.
 
+## Hands-on
+
+**Reading a shuffle from the REST API** (the numbers behind the UI's shuffle columns):
+
+```bash
+curl -s localhost:4040/api/v1/applications/<APP>/stages/2/0/taskSummary | jq '
+  {n: .count, shuffleRead: [.shuffleReadBytes.min, .shuffleReadBytes.median, .shuffleReadBytes.max]}'
+# {n: 200, shuffleRead: [1048576, 2097152, 2147483648]}
+#  → median 2 MB, max 2 GB: ~1000x skew on one partition. Fix: AQE skew join (Ch 5.3) or salting.
+```
+
+**Config block for a 5 TB shuffle job** (opinionated platform defaults):
+
+```properties
+spark.sql.shuffle.partitions=4096        # ~1.25 GB/partition pre-AQE; AQE coalesces anyway on 3.2+
+spark.io.compression.codec=zstd          # 20-40% smaller than lz4 for ~2x CPU — benchmark first
+spark.mapOutput.useFilesystem=true       # default in 3.5; set explicitly on 3.3-3.4 (driver-OOM fix)
+spark.shuffle.compress=true
+spark.reducer.maxSizeInFlight=96m        # bigger fetch batches on network-rich clusters
+```
+
+**MapStatus math** (the driver-memory check from 4.3): 10,000 map tasks × 4,096 reduce partitions × ~32 B ≈ **1.3 GB** of driver heap for this one shuffle. On 3.3–3.4 without `spark.mapOutput.useFilesystem`, this is the driver OOM.
+
+**4.x check:** on a 4.0+ cluster with Liquid Shuffles enabled, the same job writes shuffle to configured storage, MapStatus shrinks to file metadata, and the fetch-failure class disappears — check `spark.shuffle.provider` in the environment endpoint before diagnosing 4.x shuffles with 3.x instincts.
+
 ## Self-check
 1. Why does `reduceByKey` shuffle less than `groupByKey` on the same data? *(The Aggregator on the ShuffleDependency enables map-side combining — one partial per key per map task vs every row.)*
 2. A 10k-task, 4k-partition shuffle OOMs the driver on Spark 3.4. Name the structure and the config. *(MapStatus array in MapOutputTracker (~1.3 GB); set `spark.mapOutput.useFilesystem=true` — default in 3.5.)*
