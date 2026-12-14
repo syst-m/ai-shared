@@ -57,6 +57,39 @@ The standard right-sizing loop for a fleet:
 
 **Watch:** the "executor OOMKilled but JVM fine" pattern = container limit < heap + native (7.2 formula). The "executor exits with exit code 137" = same thing. The "executor exits with exit code 52/54" = JVM OOM (heap) — different fix (7.5 step 2).
 
+## Hands-on
+
+**The sizing arithmetic** (7.4) for `--executor-memory 16g` with default overhead:
+
+```text
+overhead       = max(384m, 0.1 × 16384m) = 1638m   # off-heap adds max(384m, 10%) MORE
+JVM heap       = 16384m − 1638m           = 14746m
+reserved       = 300m                                 # never available to Spark
+unified        = 14746m − 300m            = 14446m
+user           = 14446m − 300m            = 14146m
+storage pool   = 0.5 × 14146m             = 7073m    # spark.memory.fraction=0.5 (3.x default)
+execution pool = 14146m − 7073m           = 7073m
+```
+
+**Read the real numbers off a running app:**
+
+```bash
+curl -s localhost:4040/api/v1/applications/<APP>/stages/1/0/taskMetrics | \
+  jq '.[0].memoryMetrics'
+# {"peakExecutionMemory": 3221225472, "spillSize": 1073741824}
+# 3.0 GB peak + 1.0 GB spilled on a 7.07 GB execution pool: the stage fits but spilled.
+# Check skew (one task at 3 GB vs a 200 MB median) BEFORE resizing — Ch 7.3's Watch box.
+```
+
+**Off-heap execution** (the 4.x-relevant config block):
+
+```properties
+spark.memory.offHeap.enabled=true
+spark.memory.offHeap.size=4g        # execution moves off-heap; storage stays on-heap
+spark.executor.memoryOverhead=1g    # off-heap size is NOT carved from executor.memory —
+                                    # size the container/pod for memory + overhead + off-heap
+```
+
 ## Self-check
 1. A 10 GB executor's usable unified memory is ~5.8 GB. Derive it. *(10 GB − 300 MB reserved = 9.7 GB × 0.6 fraction ≈ 5.8 GB; storage floor = 0.5 of that.)*
 2. Why does a 40 GB single executor hold less than two 20 GB executors? *(Compressed-OOP loss above ~31 GB doubles reference size — ~10-30% capacity loss.)*

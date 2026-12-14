@@ -50,6 +50,38 @@ Spark has **no replication for in-flight computation**: it recovers by *recomput
 
 Structured Streaming's write path adds the **offset log** (`_spark_metadata` / checkpoint dir): each micro-batch's output files are recorded in a log before being visible; a replayed batch detects its offset already committed and skips re-write — this is the *actual* exactly-once mechanism (idempotent replay via metadata), not a distributed transaction. **4.x** streaming planner changes (Ch. 3) alter the per-batch execution; the offset-log contract is stable.
 
+## Hands-on
+
+**The V1 write protocol** (8.2) — the staging dance, on a small table:
+
+```python
+df.write.mode("overwrite").format("parquet").save("/tmp/out")
+# ls /tmp/out: part-*.parquet only — no _SUCCESS marker (removed in 2.4; tools that
+# glob for it break on 3.x/4.x — a classic tertiary-platform bug)
+df.write.mode("append").format("parquet").save("/tmp/out")   # adds files, no rewrite
+```
+
+**The S3 commit problem** (8.3): the same write to `s3a://` on 3.5 renames every file into place — list-before-rename on S3A is slow and non-atomic. The 3.5+ fix:
+
+```properties
+spark.sql.sources.directoryAllocationPolicy.enabled=true   # SPARK-52752: allocate directories, not per-file renames
+```
+
+**The V2 write path** (8.4) — the atomic path table formats give you:
+
+```python
+df.writeTo("iceberg_catalog.sales.sales").overwrite(...)   # snapshot replace: zero file renames,
+                                                            # atomic, and the table IS the metadata
+```
+
+**Checkpointing** (8.1):
+
+```python
+spark.sparkContext.setCheckpointDir("hdfs:///checkpoints")
+clean = raw.rdd.map(normalize).checkpoint()   # eager job writes the RDD; lineage cut here
+# 4.x: RDDs are maintenance-mode (Ch 1) — the DataFrame equivalent is cache() or writing a table
+```
+
 ## Self-check
 1. A task fails 3 times on 3 different executors; the 4th attempt succeeds. What config allowed this, and what does the UI show? *(spark.task.maxFailures=4; UI shows 3 failed attempts + 1 success in the stage's task table.)*
 2. Why does `Overwrite` on a partitioned table sometimes delete partitions the query didn't touch? *(STATIC partitionOverwriteMode (default) drops all partitions; set DYNAMIC.)*

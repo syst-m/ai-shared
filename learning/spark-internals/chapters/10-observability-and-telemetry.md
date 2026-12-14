@@ -59,6 +59,40 @@ The architectural fact: **the event log is the single durable record.** The live
 | "Is the cluster queue full?" | YARN RM API / K8s metrics — **not** Spark |
 | "Did the driver OOM?" | Driver logs (Ch. 2) + event log ApplicationEnd; metrics JVM heap |
 
+## Hands-on
+
+**The four queries every platform product starts with** (History Server REST, 10.3):
+
+```bash
+curl -s http://hs.acme.com:18080/api/v1/version | jq -r .spark.version
+curl -s "http://hs.acme.com:18080/api/v1/applications?minDate=2026-12-01" | \
+  jq '.[] | {id, name, startTime, attempts: (.attempts | length)}'
+curl -s "http://hs.acme.com:18080/api/v1/applications/<APP>/sql?details=false" | \
+  jq '.[] | {id, description: ((.description // "")[0:60]), duration}'
+curl -s "http://hs.acme.com:18080/api/v1/applications/<APP>/stages?status=FAILED" | \
+  jq '[.[].stageId]'
+```
+
+`/sql` is the query registry (one row per action, 10.2) — the join key for a query-insight product; `details=true` adds the physical plan per query.
+
+**metrics.properties** (10.4) — the fleet-wide push:
+
+```properties
+# metrics.properties, mounted into every driver and executor
+*.sink.prometheus.class=org.apache.spark.metrics.sink.PrometheusSink
+*.sink.prometheus.properties=host 0.0.0.0 port 10000
+*.sink.prometheus.level=INFO
+```
+
+**The 4.x ingestion check** (10.2):
+
+```bash
+hdfs dfs -ls s3a://spark-logs/ | head
+# 3.5:  app-20261201.../0.eventlog                       (one file per app attempt)
+# 4.0+: app-20261201.../0.eventlog, 1.eventlog, 2.eventlog  (rolling, spark.eventLog.rolling.maxFileSize)
+# A collector that assumes one file per app silently stops ingesting after the first part on 4.x.
+```
+
 ## Self-check
 1. An app died 3 days ago; you need its task-level spill metrics. Which source, and what must have been true? *(Event log (or HS REST over it); `spark.eventLog.enabled=true` at runtime and the log retained.)*
 2. What's the 4.x event-log change that breaks naive parsers? *(Log rotation → multiple part-files per app with a SparkListenerLogRoll marker.)*

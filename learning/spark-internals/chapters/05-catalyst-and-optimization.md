@@ -71,6 +71,48 @@ Enabled by `spark.sql.cbo.enabled=true` (default **false** — a platform decisi
 - **Catalog providers** (`spark.sql.catalog.*`) — V2 catalogs (Delta, Iceberg, JDBC) replace the Hive metastore per-catalog; extensions can register catalogs that *are* the platform's governance layer.
 - **Query tags / listeners:** `spark.sql.queryExecutionListeners` — in-process listeners receiving `QueryExecution` per query (lineage tools, cost meters, and query-insight products are built here — this is the pgsql-insights-class product surface for Spark).
 
+## Hands-on
+
+**See all four transformations in one command:**
+
+```sql
+EXPLAIN EXTENDED
+SELECT region, SUM(amount)
+FROM sales JOIN users ON sales.user_id = users.id
+WHERE status = 'open'
+GROUP BY region;
+```
+
+The output is labeled `parsed plan` → `analyzed plan` → `optimized plan` → `physical plan` (Ch 5.1). On 3.x this is the ANTLR parser's output; on **4.0+** the parsed plan comes from the new parser (Ch 5.1) — same four sections, different parser internals, and some extension rules that matched parser ASTs on 3.5 stop firing.
+
+**Turn on CBO and watch a join flip:**
+
+```sql
+ANALYZE TABLE sales COMPUTE STATISTICS FOR ALL COLUMNS;
+SET spark.sql.cbo.enabled=true;                    -- default false on 3.x
+SET spark.sql.cbo.joinDerivation.enabled=true;     -- infer join output rows
+EXPLAIN SELECT ... -- sizeEstimate now appears on scan nodes; SMJ may flip to SHJ if a side is small
+```
+
+**AQE inspection** (default on in 4.0, opt-in 3.2–3.5):
+
+```sql
+SET spark.sql.adaptive.enabled=true;
+EXPLAIN SELECT ...   -- physical plan root becomes AdaptiveSparkPlan (3.x) / AdaptiveSparkPlanExec
+-- after the query runs, the SQL tab shows the *final* plan per stage boundary —
+-- coalesced partition counts and merged map stages appear only here, not in EXPLAIN.
+```
+
+**Extension smoke test** (the Ch 5.4 pattern, end to end):
+
+```bash
+spark-submit --conf spark.sql.extensions=com.acme.InlineUdfExtension,... app.py
+```
+
+```python
+spark.sql("SELECT acme.inline_udf_probe(1)").show()  # resolves only if the extension registered
+```
+
 ## Self-check
 1. Where does `SELECT *` expansion happen, and why does that matter for a platform that generates column lists from the metastore? *(Analysis phase; generated lists duplicate analyzer work and break when the table schema drifts between generation and execution.)*
 2. A query plan broadcasts a 2 TB table and OOMs. Two root causes, two fixes. *(No table stats (sizeInBytes=0/HDFS-only) → run ANALYZE or automate it; threshold misconfig → `spark.sql.autoBroadcastJoinThreshold`. With AQE on, also check measured-size conversion.)*

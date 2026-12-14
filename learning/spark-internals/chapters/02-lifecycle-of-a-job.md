@@ -88,6 +88,49 @@ The DAGScheduler's only job is to turn an RDD dependency graph into **stages** a
 
 **"App restarts executors repeatedly"** — executor OOM (Ch. 7 sizing), preemption (YARN capacity), K8s eviction (node pressure), or `spark.executor.heartbeatInterval` vs `spark.network.timeout` mismatch (default 10s/120s) on loaded executors.
 
+## Hands-on
+
+The submission path, both platforms:
+
+```bash
+# YARN, cluster mode — the production pattern (Ch 2.1)
+spark-submit --master yarn --deploy-mode cluster \
+  --conf spark.executor.instances=20 \
+  --conf spark.executor.memoryOverhead=1g \
+  --conf spark.eventLog.enabled=true \
+  --class com.acme.EtlJob target/etl-1.0.jar
+
+# Kubernetes, native spark-submit
+spark-submit --master k8s://https://k8s.acme.com:6443 \
+  --deploy-mode cluster \
+  --conf spark.kubernetes.container.image=acme/spark:3.5.3 \
+  --conf spark.kubernetes.authenticate.driver.serviceAccountName=spark \
+  --conf spark.executor.instances=10 \
+  local:///opt/spark/jobs/etl-1.0.jar
+```
+
+Watching the sequence from 2.2 live — driver REST is the fastest instrument:
+
+```bash
+curl -s localhost:4040/api/v1/applications | jq '.[0].id'      # app id
+curl -s localhost:4040/api/v1/applications/<APP>/jobs | \
+  jq '.[] | {jobId, status, numStages, submissionTime}'        # job queue state
+curl -s localhost:4040/api/v1/applications/<APP>/stages | \
+  jq '.[] | {stageId, status, numTasks, numActiveTasks, numFailedTasks}'
+curl -s localhost:4040/api/v1/applications/<APP>/environment | \
+  jq '.sparkProperties'   # the EFFECTIVE config — Ch 2.1 precedence resolved
+```
+
+Sample `jobs` entry and how to read it:
+
+```json
+{"jobId": 3, "status": "RUNNING", "numStages": 1,
+ "stageIds": [2], "submissionTime": "2026-12-14T18:02:11.4Z",
+ "jobGroup": "etl.daily", "description": "count at SalesAgg.scala:44"}
+```
+
+`jobGroup` comes from `sc.setJobGroup(...)` (Ch 1) — orchestrators tag it to trace their apps; `description` is the call site of the action that triggered it. The `stages` entry's `numActiveTasks` vs `numCompleteTasks` is the straggler detector from the Watch boxes.
+
 ## Self-check
 1. A job has 3 joins in a chain. How many stages, and why? *(4 — each ShuffleDependency ends a stage; 3 joins = 3 shuffles + the final result stage. Broadcast joins add no shuffle and thus no stage.)*
 2. Why does a job on S3-only input still show a 3-second delay before the first task launches, and what config removes it? *(Locality wait for node/rack-local offers that can never exist for object-store reads; set `spark.locality.wait=0s`.)*

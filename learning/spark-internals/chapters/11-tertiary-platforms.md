@@ -83,6 +83,31 @@ drivers → event logs → (S3 notifications / Kafka topic / log shipper)
 - [ ] Version upgrade process with the **4.x** audit list (parser, log rotation, RDD deprecation, Java 17) (Ch. 5/10/1/7)
 - [ ] Runbook: the Watch boxes from every chapter as the triage tree (queued jobs → Ch. 2; stragglers → Ch. 4; OOMs → Ch. 7; fetch failures → Ch. 4; plan regressions → Ch. 5; pod evictions → Ch. 9)
 
+## Hands-on
+
+**Version feature-detection** (11.4's trap in three lines):
+
+```python
+v = spark.version                       # "3.5.10" or "4.1.4" — gate every version-gated feature on this
+if int(v.split(".")[0]) >= 4:
+    ingest_rolled_event_log(app_dir)    # multi-part event logs (Ch 10.2) — a one-file parser stalls silently
+```
+
+**The Connect session** (11.2) — embedding without a JVM:
+
+```python
+spark = SparkSession.builder.remote("sc://gateway.acme.com:15002").getOrCreate()
+spark.sql("SELECT 1").collect()         # gRPC ConnectPlan -> Connect Server inside the driver JVM
+```
+
+**The orchestrator's state-machine inputs** (Pattern C, 11.3):
+
+```bash
+curl -s localhost:4040/api/v1/applications/<APP> | \
+  jq '.attempts[0] | {startTime, endTime}'   # live: driver REST; durable: History Server REST —
+# a submit exit code of 0 is not proof of a running app (11.3's trap)
+```
+
 ## Self-check
 1. You're building a query-insight product for a 4.x fleet. Name the ingestion source and the schema keys. *(Event log SQL event family; keys (app_id, execution_id) for queries, (app_id, job, stage, attempt, task, attempt) for tasks; handle 4.x rotated part-files.)*
 2. Why does a Thrift Server give worse tenant isolation than Spark Connect? *(Thrift: all connections share one SparkContext (temp views, configs, cache collide); Connect: isolated sessions per client over one driver.)*

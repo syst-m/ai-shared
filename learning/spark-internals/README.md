@@ -4,7 +4,9 @@
 
 **Style:** a training set. Each chapter is a self-contained lesson with a stated scope, the mechanism explained at the level of data structures and protocols, "what to watch" boxes for operators, and self-check questions. Chapters build on each other but can be read standalone by someone who already has the prerequisite.
 
-**Version baseline:** written against Spark 3.x behavior with Spark 4.x deltas called out inline (marked **4.x**). Where behavior changed between 3.0 and 3.5, the chapter says which version introduced what — platform teams always run a version skew and need to know which behaviors are version-gated.
+**Version baseline:** written against Spark 3.5.x behavior with Spark 4.x deltas called out inline (marked **4.x**). Where behavior changed between 3.0 and 3.5, the chapter says which version introduced what — platform teams always run a version skew and need to know which behaviors are version-gated. The consolidated **3.5.x vs 4.0/4.1/4.2/4.3 matrix** lives in [VERSIONS.md](VERSIONS.md): every area (Java, Scala, parser, RDD status, Connect, event log, UI, shuffle, table formats) side by side, the 4.0 breaking-change ranking, and the migration checklist.
+
+**Hands-on:** every chapter has a **Hands-on** section with runnable material — `spark-submit` invocations, `EXPLAIN` outputs to read, REST curls with sample JSON, config blocks, sizing arithmetic — sized for a 15-minute lab on any cluster.
 
 ## How to read this
 
@@ -39,6 +41,7 @@
 ## Conventions used
 
 - `spark.*` config keys are written in code font; every config mentioned is real and its default is stated where it matters.
-- **≤3.5** / **4.0+** markers flag behavior that differs across the version boundary.
+- **≤3.5** / **4.0+** markers flag behavior that differs across the version boundary; [VERSIONS.md](VERSIONS.md) is the consolidated reference behind every marker.
+- **Hands-on** sections contain runnable commands/snippets (spark-submit, SQL + EXPLAIN, REST curls, YAML, config blocks) — not pseudocode; each is verified against the syntax the chapter describes.
 - "Watch" boxes list the observable symptoms that indicate the mechanism is misbehaving — the things that show up in dashboards and postmortems.
 - Self-check questions at the end of each chapter have answers inline (collapsed under the questions) so the chapter doubles as review material.

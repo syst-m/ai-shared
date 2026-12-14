@@ -105,6 +105,38 @@ The critical architectural fact: **DataFrame is a thin wrapper around RDD.** `Da
 | Executor | cluster manager | worker node | until killed |
 | Shuffle blocks | map tasks | executor disk → shuffle service | until app end (3.x) |
 
+## Hands-on
+
+A session, a plan, and the partition-count fact, in ~10 lines:
+
+```python
+from pyspark.sql import SparkSession, functions as F
+
+spark = SparkSession.builder.appName("ch01").getOrCreate()   # creates/reuses SparkContext
+
+df = (spark.read.parquet("s3a://warehouse/sales/")           # FileScan parquet leaf
+      .where(F.col("status") == "open")                       # narrow Filter, same stage
+      .withColumn("amount_usd", F.col("amount") / 100))       # narrow projection
+
+df.explain()            # prints all four plan variants (Ch 5): parsed/analyzed/optimized/physical
+df.rdd.getNumPartitions()  # leaf partition count = input file splits — Ch 1's parallelism fact
+
+df.count()   # action #1 → new QueryExecution → job #1 (scan, no shuffle)
+df.show(5)   # action #2 → new QueryExecution → job #2 (reads just enough partitions)
+```
+
+Things to verify while running it:
+- Open the driver UI (`http://<driver>:4040`) → **Jobs** tab: two jobs, one stage each. The `show()` job reads a *subset* of partitions — that's the "cheap action" behavior from 1.2.
+- `df.explain()` output vs the UI's SQL tab plan — identical, because both render the same `QueryExecution`.
+- On a cluster with `spark.sql.extensions` set, the extensions' injected rules appear in the optimized plan — check a rule name from your platform in the `explain()` output.
+
+Session patterns to try (the platform decision from 1.2):
+```bash
+# session-per-app (default): one SparkSession per spark-submit
+# session-per-user on a shared driver (Spark Connect, 4.x — Ch 11):
+spark = SparkSession.builder.remote("sc://gateway.acme.com:15002").getOrCreate()
+```
+
 ## Self-check
 1. You call `df.count()` then `df.show()` on the same uncached DataFrame. How many jobs run, and how many times is Catalyst optimization run? *(Two jobs — count and show are both actions; optimization runs twice, once per QueryExecution.)*
 2. A user reports "my DataFrame has 50,000 partitions" from a 50 GB input of 200k small files. Where does that number come from, and what is the first fix? *(Leaf RDD partitions = input splits ≈ one per small file; fix is input compaction or `spark.sql.files.maxPartitionBytes`-driven merging on read.)*
