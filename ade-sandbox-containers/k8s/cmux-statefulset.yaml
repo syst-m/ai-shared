@@ -195,6 +195,15 @@ spec:
             - name: claude-agents
               mountPath: /home/cmux/.claude/agents
               readOnly: true
+            # The skills library, mounted as a directory for the same reason as
+            # agents/ above: ~/.claude/skills/<name>/SKILL.md is where Claude Code
+            # discovers skills, and a directory mount propagates ConfigMap edits to a
+            # running pod without a restart. Without this a sandbox Claude can spawn
+            # the right subagent but has no idea the project ships skills, so it
+            # re-derives work the skill already encodes.
+            - name: claude-skills
+              mountPath: /home/cmux/.claude/skills
+              readOnly: true
           startupProbe:
             tcpSocket:
               port: ssh
@@ -252,6 +261,65 @@ spec:
         - name: claude-agents
           configMap:
             name: claude-agents
+        # Skills library, from ConfigMap claude-skills. The `items` list is required,
+        # not optional: ConfigMap keys may not contain `/`, so every file carries a
+        # flattened key (kaniko-builds__SKILL.md) and items[].path rebuilds the real
+        # nested path (kaniko-builds/SKILL.md) that Claude Code needs to discover it.
+        # Regenerate with: k8s/sync-claude-config.sh --print-mount
+        - name: claude-skills
+          configMap:
+            name: claude-skills
+            items:
+              - key: ade-sandbox-deploy__SKILL.md
+                path: ade-sandbox-deploy/SKILL.md
+              - key: ade-sandbox-update-rollout__SKILL.md
+                path: ade-sandbox-update-rollout/SKILL.md
+              - key: cmux-sandbox-connect__SKILL.md
+                path: cmux-sandbox-connect/SKILL.md
+              - key: kaniko-builds__SKILL.md
+                path: kaniko-builds/SKILL.md
+              - key: decision-gate__dataset.jsonl
+                path: decision-gate/dataset.jsonl
+              - key: decision-gate__eval.py
+                path: decision-gate/eval.py
+              - key: decision-gate__gate.py
+                path: decision-gate/gate.py
+              - key: decision-gate__pre-tool-gate.sh
+                path: decision-gate/pre-tool-gate.sh
+              - key: decision-gate__prompts.py
+                path: decision-gate/prompts.py
+              - key: decision-gate__SKILL.md
+                path: decision-gate/SKILL.md
+              - key: decision-gate__stash-prompt.sh
+                path: decision-gate/stash-prompt.sh
+              - key: decision-match__SKILL.md
+                path: decision-match/SKILL.md
+              - key: decision-models.md
+                path: decision-models.md
+              - key: decision-route__SKILL.md
+                path: decision-route/SKILL.md
+              - key: decision-score__SKILL.md
+                path: decision-score/SKILL.md
+              - key: decision-verify__SKILL.md
+                path: decision-verify/SKILL.md
+              - key: npu-decisions__SKILL.md
+                path: npu-decisions/SKILL.md
+              - key: npu-embeddings__SKILL.md
+                path: npu-embeddings/SKILL.md
+              - key: npu-image-edit__SKILL.md
+                path: npu-image-edit/SKILL.md
+              - key: npu-image-generate__fluxgen.sh
+                path: npu-image-generate/fluxgen.sh
+              - key: npu-image-generate__SKILL.md
+                path: npu-image-generate/SKILL.md
+              - key: npu-omni__SKILL.md
+                path: npu-omni/SKILL.md
+              - key: npu__SKILL.md
+                path: npu/SKILL.md
+              - key: parallel-plan-execution__SKILL.md
+                path: parallel-plan-execution/SKILL.md
+              - key: parallel-plan-execution__work-package-template.md
+                path: parallel-plan-execution/work-package-template.md
   volumeClaimTemplates:
     - metadata:
         name: workspace
