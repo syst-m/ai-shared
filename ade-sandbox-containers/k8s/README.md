@@ -18,6 +18,7 @@ k8s/
   namespace.yaml           # ade-sandbox
   services.yaml            # headless (governing) + LoadBalancer per runtime
   rbac.yaml                # cmux-dev ServiceAccount + ClusterRole + RoleBinding per namespace
+                           # + a narrow ClusterRole/ClusterRoleBinding for cluster-scoped reads
   agent-config.yaml        # ade-agent-env (env vars) + ade-agent-files (codex/claude files)
   claude-config.yaml       # claude-user-config (CLAUDE.md, rules.md) + claude-agents
                            # (agents/*.md) + claude-skills (the skills library)
@@ -161,22 +162,33 @@ has no `serviceAccountName`: Orca doesn't shell into the cluster, so it keeps th
 RBAC-less `default` SA. See the header of `rbac.yaml` for the reasoning.
 
 **Scope: full control in every namespace except kube-system.** That exclusion is
-why the file is a `ClusterRole` plus one `RoleBinding` per namespace rather than a
-single `ClusterRoleBinding` — a ClusterRoleBinding grants its role in *every*
-namespace with no way to carve one out, so excluding kube-system requires binding
-per namespace. Two consequences of choosing RoleBindings over a ClusterRoleBinding:
+why the broad grant is a `ClusterRole` plus one `RoleBinding` per namespace rather
+than a single `ClusterRoleBinding` — a ClusterRoleBinding grants its role in
+*every* namespace with no way to carve one out, so excluding kube-system requires
+binding per namespace. Two consequences of that choice:
 
 - **New namespaces need a RoleBinding added.** A binding isn't inherited from a
   namespace existing, and RBAC is additive, so the only way to grant or revoke a
   namespace is to add or delete its binding here.
-- **`kubectl get ns` is still Forbidden.** `namespaces` is a cluster-scoped
-  resource, and RoleBindings only grant within their own namespace — so the pod can
-  work inside all 24 namespaces but cannot list them. (`kubectl auth can-i get
-  namespaces` answers `yes` anyway; for non-namespaced resources the `can-i`
-  answer and the real call disagree. Trust the real call.) Granting namespace
-  *listing* would take a small ClusterRoleBinding for `namespaces: get,list,watch`
-  — a cluster-scope grant, which is a different class of permission than the
-  per-namespace bindings and deliberately not added here.
+- **RoleBindings cannot grant cluster-scoped resources at all.** `namespaces`,
+  `clusterroles`, `clusterrolebindings`, `clusterissuers` and CRDs live above the
+  namespace layer, so no number of RoleBindings reaches them.
+
+The second gap is closed by a **second, separate** ClusterRole —
+`ade-sandbox-cluster-read`, bound by a ClusterRoleBinding — rather than by binding
+the broad `cmux-dev` role a second way. Binding `*/*/*` at cluster scope would
+grant full control in kube-system too, which is the one thing the per-namespace
+layout exists to prevent (and effectively cluster-admin). So the file now carries
+both binding kinds, on purpose, for two different roles: the broad `cmux-dev` role
+is bound per-namespace only, and the narrow `ade-sandbox-cluster-read` role is
+bound at cluster scope only. It grants read on CRDs and write on
+clusterroles/clusterrolebindings/clusterissuers — what a release like freeidp
+applies — plus `namespaces: get,list,watch`, so `kubectl get ns` works.
+
+`kubectl auth can-i get namespaces` answered `yes` even before that grant existed;
+for non-namespaced resources the `can-i` answer and the real call disagree. Trust
+the real call — the pre-change pod returned `Error from server (Forbidden)` for
+`kubectl get ns` while `can-i` said yes.
 
 Changing RBAC needs no pod restart: the API server evaluates grants per request,
 and the token is tied to the ServiceAccount. Editing an existing RoleBinding's
@@ -276,7 +288,14 @@ kubectl -n ade-sandbox get sts,pods,pvc,svc -o wide
 kubectl -n ade-sandbox exec cmux-dev-0 -- bash -lc '
   claude --version; codex --version; opencode --version
   go version; java -version 2>&1 | head -1; python3.12 --version
-  bun --version; uv --version; kubectl version --client; gh --version | head -1'
+  bun --version; uv --version; kubectl version --client; gh --version | head -1
+  # make + C toolchain + helm + rust: without gcc, `go test -race` cannot compile
+  # (Go defaults CGO_ENABLED=0 with no cc), so CGO_ENABLED is the check that
+  # actually proves the toolchain landed — not just that `gcc` is on PATH.
+  make --version | head -1; gcc --version | head -1
+  go env CGO_ENABLED                   # expect 1
+  helm version --short                 # expect v3.19.0+g...
+  rustc --version; cargo --version'
 kubectl -n ade-sandbox exec orca-dev-0 -- df -h /home/orca/workspace
 ```
 
@@ -291,6 +310,10 @@ ssh -p 2222 cmux@10.10.111.139 '
   kubectl get pods -n ade-sandbox      # works via the cmux-dev SA token
   kubectl auth can-i get pods -n monitoring    # yes — full control outside kube-system
   kubectl auth can-i get pods -n kube-system   # no — the one namespace left out
+  # cluster-scoped, from the ClusterRoleBinding. These two are what a freeidp
+  # `helm template | kubectl apply` used to print two Forbidden lines for.
+  kubectl get ns                               # yes — namespaces is cluster-scoped
+  kubectl get clusterrole freeidp-controller   # yes
 '
 ```
 
