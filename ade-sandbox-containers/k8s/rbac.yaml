@@ -7,15 +7,31 @@
 # `serviceAccountName` gets the namespace `default` SA, which has no RBAC
 # grants, so every call answers `Forbidden`.
 #
-# This file gives the cmux pod its own identity and a scoped Role, which is the
-# k8s-native equivalent of the laptop's ~/.kube/config: same tool, an identity
-# scoped to what a dev sandbox should see instead of a cluster-admin client
-# certificate. kubectl needs no kubeconfig file and no token refresh — the
-# projected SA token rotates on its own and kubectl picks it up automatically.
+# This file gives the cmux pod its own identity and the permissions that come
+# with it — the k8s-native equivalent of the laptop's ~/.kube/config: same tool,
+# an identity granted by RBAC instead of a cluster-admin client certificate.
+# kubectl needs no kubeconfig file and no token refresh — the projected SA token
+# rotates on its own and kubectl picks it up automatically.
 #
-# Scope: read-only over the ade-sandbox namespace, plus pods/exec (so the
-# sandbox can shell into sibling pods). Nothing cluster-wide — `kubectl get ns`
-# from the pod stays Forbidden by design.
+# Scope: full control in every namespace except kube-system.
+#
+# Why a ClusterRole *and* per-namespace RoleBindings, rather than the single
+# ClusterRoleBinding that would be the obvious one-object answer: a
+# ClusterRoleBinding grants its role in *every* namespace with no way to carve
+# one out, so excluding kube-system requires binding per namespace. The
+# ClusterRole holds the rules once; each RoleBinding below applies it to one
+# namespace. Adding a namespace means adding a RoleBinding here — a binding is
+# not inherited from the namespace's existence, and RBAC is additive, so the
+# only way to revoke a namespace is to delete its binding.
+#
+# What "full control" costs in practice: verbs `*` includes `get` on Secrets, so
+# the sandbox can now read plaintext Secret *data* in all 24 namespaces (not just
+# the ones it used to see), and `pods/exec` everywhere means it can shell into any
+# pod in the cluster except kube-system's. That is strictly more than the
+# previous read-only-on-ade-sandbox grant, and it is what was asked for.
+#
+# Changing RBAC needs no pod restart: the API server evaluates grants per
+# request, and the token is tied to the ServiceAccount, which is unchanged here.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -25,29 +41,25 @@ metadata:
     app: cmux-dev
     app.kubernetes.io/part-of: ade-sandbox
 ---
+# The rules, defined once. Bound per-namespace by the RoleBindings below — never
+# by a ClusterRoleBinding, which would silently grant kube-system too.
 apiVersion: rbac.authorization.k8s.io/v1
-kind: Role
+kind: ClusterRole
 metadata:
   name: cmux-dev
-  namespace: ade-sandbox
   labels:
-    app: cmux-dev
     app.kubernetes.io/part-of: ade-sandbox
 rules:
-  # Read-only over the workloads and config in this namespace.
-  - apiGroups: [""]
-    resources: ["pods", "services", "configmaps", "events", "persistentvolumeclaims"]
-    verbs: ["get", "list", "watch"]
-  # `kubectl logs`.
-  - apiGroups: [""]
-    resources: ["pods/log"]
-    verbs: ["get", "list", "watch"]
-  # `kubectl exec`. Not a read verb: exec runs arbitrary commands in a peer
-  # pod, so it is the one write-ish permission here. Scoped to this namespace.
-  - apiGroups: [""]
-    resources: ["pods/exec"]
-    verbs: ["create"]
+  # `*` apiGroups covers the core group ("") plus apps, batch, networking.k8s.io,
+  # rbac.authorization.k8s.io, apiextensions.k8s.io and every CRD group in the
+  # cluster — so custom resources (CloudNativePG clusters, cert-manager
+  # certificates, MetalLB pools) are included without enumerating them.
+  - apiGroups: ["*"]
+    resources: ["*"]
+    verbs: ["*"]
 ---
+# One binding per namespace, all referencing the ClusterRole above. Every
+# namespace in the cluster except kube-system.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
@@ -62,5 +74,373 @@ subjects:
     namespace: ade-sandbox
 roleRef:
   apiGroup: rbac.authorization.k8s.io
-  kind: Role
+  kind: ClusterRole
+  name: cmux-dev
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: cmux-dev
+  namespace: ai-api-gateway
+  labels:
+    app.kubernetes.io/part-of: ade-sandbox
+subjects:
+  - kind: ServiceAccount
+    name: cmux-dev
+    namespace: ade-sandbox
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: cmux-dev
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: cmux-dev
+  namespace: cert-manager
+  labels:
+    app.kubernetes.io/part-of: ade-sandbox
+subjects:
+  - kind: ServiceAccount
+    name: cmux-dev
+    namespace: ade-sandbox
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: cmux-dev
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: cmux-dev
+  namespace: cnpg-system
+  labels:
+    app.kubernetes.io/part-of: ade-sandbox
+subjects:
+  - kind: ServiceAccount
+    name: cmux-dev
+    namespace: ade-sandbox
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: cmux-dev
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: cmux-dev
+  namespace: cookbook
+  labels:
+    app.kubernetes.io/part-of: ade-sandbox
+subjects:
+  - kind: ServiceAccount
+    name: cmux-dev
+    namespace: ade-sandbox
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: cmux-dev
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: cmux-dev
+  namespace: databases
+  labels:
+    app.kubernetes.io/part-of: ade-sandbox
+subjects:
+  - kind: ServiceAccount
+    name: cmux-dev
+    namespace: ade-sandbox
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: cmux-dev
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: cmux-dev
+  namespace: default
+  labels:
+    app.kubernetes.io/part-of: ade-sandbox
+subjects:
+  - kind: ServiceAccount
+    name: cmux-dev
+    namespace: ade-sandbox
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: cmux-dev
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: cmux-dev
+  namespace: freeidp
+  labels:
+    app.kubernetes.io/part-of: ade-sandbox
+subjects:
+  - kind: ServiceAccount
+    name: cmux-dev
+    namespace: ade-sandbox
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: cmux-dev
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: cmux-dev
+  namespace: image-watcher
+  labels:
+    app.kubernetes.io/part-of: ade-sandbox
+subjects:
+  - kind: ServiceAccount
+    name: cmux-dev
+    namespace: ade-sandbox
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: cmux-dev
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: cmux-dev
+  namespace: kube-node-lease
+  labels:
+    app.kubernetes.io/part-of: ade-sandbox
+subjects:
+  - kind: ServiceAccount
+    name: cmux-dev
+    namespace: ade-sandbox
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: cmux-dev
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: cmux-dev
+  namespace: kube-public
+  labels:
+    app.kubernetes.io/part-of: ade-sandbox
+subjects:
+  - kind: ServiceAccount
+    name: cmux-dev
+    namespace: ade-sandbox
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: cmux-dev
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: cmux-dev
+  namespace: link-manager
+  labels:
+    app.kubernetes.io/part-of: ade-sandbox
+subjects:
+  - kind: ServiceAccount
+    name: cmux-dev
+    namespace: ade-sandbox
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: cmux-dev
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: cmux-dev
+  namespace: metallb-system
+  labels:
+    app.kubernetes.io/part-of: ade-sandbox
+subjects:
+  - kind: ServiceAccount
+    name: cmux-dev
+    namespace: ade-sandbox
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: cmux-dev
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: cmux-dev
+  namespace: monitoring
+  labels:
+    app.kubernetes.io/part-of: ade-sandbox
+subjects:
+  - kind: ServiceAccount
+    name: cmux-dev
+    namespace: ade-sandbox
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: cmux-dev
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: cmux-dev
+  namespace: open-webui
+  labels:
+    app.kubernetes.io/part-of: ade-sandbox
+subjects:
+  - kind: ServiceAccount
+    name: cmux-dev
+    namespace: ade-sandbox
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: cmux-dev
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: cmux-dev
+  namespace: pgsi
+  labels:
+    app.kubernetes.io/part-of: ade-sandbox
+subjects:
+  - kind: ServiceAccount
+    name: cmux-dev
+    namespace: ade-sandbox
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: cmux-dev
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: cmux-dev
+  namespace: pgsi-r136
+  labels:
+    app.kubernetes.io/part-of: ade-sandbox
+subjects:
+  - kind: ServiceAccount
+    name: cmux-dev
+    namespace: ade-sandbox
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: cmux-dev
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: cmux-dev
+  namespace: registry-ns
+  labels:
+    app.kubernetes.io/part-of: ade-sandbox
+subjects:
+  - kind: ServiceAccount
+    name: cmux-dev
+    namespace: ade-sandbox
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: cmux-dev
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: cmux-dev
+  namespace: speedtest
+  labels:
+    app.kubernetes.io/part-of: ade-sandbox
+subjects:
+  - kind: ServiceAccount
+    name: cmux-dev
+    namespace: ade-sandbox
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: cmux-dev
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: cmux-dev
+  namespace: spire-server
+  labels:
+    app.kubernetes.io/part-of: ade-sandbox
+subjects:
+  - kind: ServiceAccount
+    name: cmux-dev
+    namespace: ade-sandbox
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: cmux-dev
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: cmux-dev
+  namespace: spire-system
+  labels:
+    app.kubernetes.io/part-of: ade-sandbox
+subjects:
+  - kind: ServiceAccount
+    name: cmux-dev
+    namespace: ade-sandbox
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: cmux-dev
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: cmux-dev
+  namespace: storage
+  labels:
+    app.kubernetes.io/part-of: ade-sandbox
+subjects:
+  - kind: ServiceAccount
+    name: cmux-dev
+    namespace: ade-sandbox
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: cmux-dev
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: cmux-dev
+  namespace: system-upgrade
+  labels:
+    app.kubernetes.io/part-of: ade-sandbox
+subjects:
+  - kind: ServiceAccount
+    name: cmux-dev
+    namespace: ade-sandbox
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: cmux-dev
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: cmux-dev
+  namespace: unifi-monitoring
+  labels:
+    app.kubernetes.io/part-of: ade-sandbox
+subjects:
+  - kind: ServiceAccount
+    name: cmux-dev
+    namespace: ade-sandbox
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
   name: cmux-dev
