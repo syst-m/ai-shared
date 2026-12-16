@@ -17,11 +17,17 @@ Both images bake in the same pinned toolchain plus the agent CLIs
 k8s/
   namespace.yaml           # ade-sandbox
   services.yaml            # headless (governing) + LoadBalancer per runtime
-  rbac.yaml                # cmux-dev ServiceAccount + namespace-scoped Role/RoleBinding
+  rbac.yaml                # cmux-dev ServiceAccount + ClusterRole + RoleBinding per namespace
   agent-config.yaml        # ade-agent-env (env vars) + ade-agent-files (codex/claude files)
+  claude-config.yaml       # claude-user-config (CLAUDE.md, rules.md) + claude-agents
+                           # (agents/*.md) + claude-skills (the skills library)
   orca-statefulset.yaml    # 1 replica, 120Gi iscsi-ext4 -> /home/orca/workspace
-  cmux-statefulset.yaml    # 1 replica, 120Gi iscsi-ext4 -> /home/cmux/workspace
+  cmux-statefulset.yaml    # 1 replica, 4000m CPU / 16Gi, 120Gi iscsi-ext4 -> /home/cmux/workspace
   create-agent-secret.sh   # builds ade-agent-keys from ~/.zshrc + `gh auth token`
+  create-host-key-secret.sh # builds cmux-ssh-host-key (stable sshd host keypair)
+  sync-claude-config.sh    # regenerates claude-config.yaml from the laptop's ~/.claude
+                           # (+ this repo's .claude/skills); --print-mount emits the
+                           # exact skills volume fragment the StatefulSets need
 ```
 
 ## Apply
@@ -44,7 +50,16 @@ kubectl -n ade-sandbox create secret generic cmux-ssh-key \
 # and shell history.
 k8s/create-agent-secret.sh
 
+# stable sshd host keypair, so clients stop needing `ssh-keygen -R` after every
+# pod restart (generate-once: an existing Secret is left untouched)
+k8s/create-host-key-secret.sh
+
 kubectl apply -f k8s/agent-config.yaml
+
+# CLAUDE.md + rules.md + agents/ + skills/ from the laptop's ~/.claude, merged with
+# this repo's .claude/skills (regenerates k8s/claude-config.yaml, then applies it)
+k8s/sync-claude-config.sh
+
 kubectl apply -f k8s/rbac.yaml             # must precede cmux-statefulset.yaml
 kubectl apply -f k8s/orca-statefulset.yaml -f k8s/cmux-statefulset.yaml
 kubectl -n ade-sandbox get pods -w
@@ -56,15 +71,19 @@ cmux-dev`, and a pod whose SA doesn't exist yet stays stuck in
 
 ## Agent credentials and config
 
-The agent CLIs (`claude`, `codex`, `gh`) get their settings from four objects, and
+The agent CLIs (`claude`, `codex`, `gh`) get their settings from eight objects, and
 the split is deliberate:
 
 | Object | Holds | Consumed by |
 |---|---|---|
 | Secret `ade-agent-keys` | the API keys + `GH_TOKEN` | `valueFrom.secretKeyRef` in both StatefulSets |
+| Secret `cmux-ssh-host-key` | cmux's sshd ed25519 host keypair | `CMUX_SSH_HOST_KEY[_PUB]` env, written by the entrypoint |
 | ConfigMap `ade-agent-env` | non-secret scalars (`ANTHROPIC_BASE_URL`, `CLAUDE_CODE_*`, `OPENAI_BASE_URL`) | `envFrom` in both StatefulSets |
 | ConfigMap `ade-agent-files` | `codex-config.toml`, `claude-settings.json`, `mcp.json` | mounted read-only at `/opt/agent-config` |
-| ServiceAccount `cmux-dev` (+ Role/RoleBinding) | the pod's k8s identity | `serviceAccountName` on cmux only |
+| ConfigMap `claude-user-config` | `CLAUDE.md`, `rules.md` — user-level Claude memory and the agent routing layer | subPath-mounted at `~/.claude/CLAUDE.md` and `~/.claude/rules.md` |
+| ConfigMap `claude-agents` | the agent library (`architect.md`, `debugger.md`, `deep-coder.md`, …) | mounted at `~/.claude/agents` |
+| ConfigMap `claude-skills` | the skills library — `SKILL.md` plus each skill's scripts/data, merged from the laptop's `~/.claude/skills` and this repo's `.claude/skills` | mounted at `~/.claude/skills` |
+| ServiceAccount `cmux-dev` (+ ClusterRole/RoleBindings) | the pod's k8s identity | `serviceAccountName` on cmux only |
 
 No secret value is committed to this repo — the StatefulSets reference the Secret by
 name, and `create-agent-secret.sh` is the only place the values are read.
@@ -75,7 +94,7 @@ valid env var name — kubelet skips it with an `InvalidVariableNames` warning.
 
 ### How each file reaches `$HOME`
 
-Two mechanisms, and picking the wrong one silently loses the file:
+Three mechanisms, and picking the wrong one silently loses the file:
 
 - **`codex-config.toml` and `claude-settings.json` are copied** by the
   `seed-agent-config` initContainer into `~/.codex` and `~/.claude`. Those are
@@ -90,17 +109,79 @@ Two mechanisms, and picking the wrong one silently loses the file:
   the initContainer's copy lands on the init container's own filesystem layer and
   is discarded the moment it exits. Only paths that are themselves volumes
   (emptyDir, PVC, ConfigMap, `subPath`) are shared with the main container.
+- **`CLAUDE.md` and `rules.md` are subPath-mounted**, one file each, from
+  `claude-config.yaml`. They sit inside the `~/.claude` emptyDir, so a copy would
+  also have worked — but a subPath mount keeps them byte-identical to the laptop
+  file and can't be edited into drift by a running CLI. Mounting the ConfigMap
+  over the whole `~/.claude` instead would hide the seeded `settings.json`.
+- **The agent library is mounted as a directory** at `~/.claude/agents`, which is
+  where Claude Code discovers subagents. A directory mount rather than nine
+  per-file subPaths on purpose: kubelet syncs ConfigMap *directory* mounts into a
+  running pod (~1 min), while a `subPath` mount is frozen at pod-creation time and
+  only picks up edits on the next restart. So editing an agent spec reaches a
+  running sandbox; editing `CLAUDE.md` needs a pod restart.
+- **The skills library is mounted as a directory** at `~/.claude/skills`, for the
+  same reason — that is where Claude Code discovers skills, and a directory mount
+  propagates edits without a restart. The ConfigMap can't express the nesting
+  directly: **ConfigMap keys may not contain `/`**, so every file carries a
+  flattened key (`kaniko-builds/SKILL.md` → `kaniko-builds__SKILL.md`) and the
+  StatefulSet's `items[].path` rebuilds the real path — `items[].path` *may*
+  contain `/`, which is the only way to mount a tree from a flat ConfigMap. The
+  same trick `mcp.json` → `.mcp.json` already used. `k8s/sync-claude-config.sh
+  --print-mount` emits the exact `items:` block so the two hand-written
+  StatefulSets can be checked against the generated ConfigMap in one command
+  instead of by eye.
+
+  Skills have two sources merged into one ConfigMap — the laptop's
+  `~/.claude/skills` and this repo's `.claude/skills` — with **the repo winning on
+  name collisions** (its skills are version-controlled *for* the sandbox; the
+  laptop's are personal) and a warning printed per collision. Two things are
+  excluded: `__pycache__/` (interpreter-generated) and `decision-gate/.gate-eval-cache.json`
+  (683 KB of generated eval cache — on its own 65% of the ConfigMap budget, and it
+  is rebuilt on demand).
+
+  **The apply is server-side** (`kubectl apply --server-side --force-conflicts`),
+  and that's not cosmetic. A ConfigMap's `data` is capped at 1 MiB, but
+  client-side apply stores the whole object as JSON in the
+  `kubectl.kubernetes.io/last-applied-configuration` annotation, and *annotations*
+  are capped at 262,144 bytes — a much smaller ceiling, hit first. `claude-skills`
+  is ~291 KB of data, so a client-side apply dies with `metadata.annotations: Too
+  long` long before the 1 MiB limit matters. Server-side apply keeps field
+  ownership in the API server and has no such annotation, leaving 1 MiB as the only
+  ceiling; `--force-conflicts` adopts fields on the ConfigMaps that were originally
+  created client-side.
 
 ### kubectl in the sandbox
 
-`rbac.yaml` gives the cmux pod a namespace-scoped identity — pods/services/
-configmaps/events/PVCs read, `pods/log`, and `pods/exec` create in `ade-sandbox` —
-which is the k8s-native equivalent of the laptop's `~/.kube/config`: same binary,
-an identity scoped to what a dev sandbox should see instead of a cluster-admin
-client certificate. The projected SA token rotates on its own and kubectl picks it
-up with no kubeconfig file. `orca-statefulset.yaml` deliberately has no
-`serviceAccountName`: Orca doesn't shell into the cluster, so it keeps the RBAC-less
-`default` SA. See the header of `rbac.yaml` for the reasoning.
+`rbac.yaml` gives the cmux pod its own identity — the k8s-native equivalent of the
+laptop's `~/.kube/config`: same binary, an identity granted by RBAC instead of a
+cluster-admin client certificate. The projected SA token rotates on its own and
+kubectl picks it up with no kubeconfig file. `orca-statefulset.yaml` deliberately
+has no `serviceAccountName`: Orca doesn't shell into the cluster, so it keeps the
+RBAC-less `default` SA. See the header of `rbac.yaml` for the reasoning.
+
+**Scope: full control in every namespace except kube-system.** That exclusion is
+why the file is a `ClusterRole` plus one `RoleBinding` per namespace rather than a
+single `ClusterRoleBinding` — a ClusterRoleBinding grants its role in *every*
+namespace with no way to carve one out, so excluding kube-system requires binding
+per namespace. Two consequences of choosing RoleBindings over a ClusterRoleBinding:
+
+- **New namespaces need a RoleBinding added.** A binding isn't inherited from a
+  namespace existing, and RBAC is additive, so the only way to grant or revoke a
+  namespace is to add or delete its binding here.
+- **`kubectl get ns` is still Forbidden.** `namespaces` is a cluster-scoped
+  resource, and RoleBindings only grant within their own namespace — so the pod can
+  work inside all 24 namespaces but cannot list them. (`kubectl auth can-i get
+  namespaces` answers `yes` anyway; for non-namespaced resources the `can-i`
+  answer and the real call disagree. Trust the real call.) Granting namespace
+  *listing* would take a small ClusterRoleBinding for `namespaces: get,list,watch`
+  — a cluster-scope grant, which is a different class of permission than the
+  per-namespace bindings and deliberately not added here.
+
+Changing RBAC needs no pod restart: the API server evaluates grants per request,
+and the token is tied to the ServiceAccount. Editing an existing RoleBinding's
+`roleRef` *is* another matter — that field is immutable, so switching a binding
+from a Role to a ClusterRole requires deleting it and re-applying.
 
 On **cmux**, sshd's `SetEnv` is generated at container start from the full container
 environment, which is what makes these vars visible to an SSH-launched shell — see
@@ -208,7 +289,8 @@ ssh -p 2222 cmux@10.10.111.139 '
   ls -l ~/.mcp.json ~/.claude/settings.json ~/.codex/config.toml
   gh auth status                       # "Logged in ... (GH_TOKEN)"
   kubectl get pods -n ade-sandbox      # works via the cmux-dev SA token
-  kubectl auth can-i get pods -n kube-system   # no — namespace-scoped by design
+  kubectl auth can-i get pods -n monitoring    # yes — full control outside kube-system
+  kubectl auth can-i get pods -n kube-system   # no — the one namespace left out
 '
 ```
 
