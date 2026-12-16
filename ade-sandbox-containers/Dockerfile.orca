@@ -94,10 +94,15 @@ rm /tmp/go.tar.gz
 EOF
 
 # --- Rust (the rust component tarball: rustc + cargo + std) -------------------
-# Extracted rather than installed via rustup-init: the image pins a toolchain by
-# version+checksum, and rustup's own database would resolve "stable" to whatever is
-# current at build time. rustc finds its stdlib via an RPATH of $ORIGIN/../lib, so
-# the extracted layout has to keep bin/ and lib/ as siblings under /opt/rust.
+# Pinned by version+checksum instead of going through rustup-init, whose own
+# database would resolve "stable" to whatever is current at build time.
+#
+# The tarball is a rust-installer *bundle* (rustc/, cargo/, rust-std-*/,
+# clippy-preview/, install.sh), not a flat bin/+lib/ tree. `tar --strip-components=1
+# -C /opt/rust` therefore yields /opt/rust/rustc/bin/rustc and never creates
+# /opt/rust/bin: the build exits 0, the checksum passes, the COPY lands, and rustc is
+# still missing from PATH. install.sh is what rustup itself runs, and it lays down the
+# bin/ + lib/ + lib/rustlib/ layout rustc's $ORIGIN/../lib RPATH requires.
 RUN <<'EOF'
 set -eu
 case "${TARGETARCH}" in
@@ -108,9 +113,10 @@ esac
 curl -fsSL --retry 3 -o /tmp/rust.tar.xz \
   "https://static.rust-lang.org/dist/rust-${RUST_VERSION}-${RUST_ARCH}-unknown-linux-gnu.tar.xz"
 echo "${RUST_SHA}  /tmp/rust.tar.xz" | sha256sum -c -
-mkdir -p /opt/rust
-tar -xJf /tmp/rust.tar.xz -C /opt/rust --strip-components=1
-rm /tmp/rust.tar.xz
+tar -xJf /tmp/rust.tar.xz -C /tmp
+"/tmp/rust-${RUST_VERSION}-${RUST_ARCH}-unknown-linux-gnu/install.sh" \
+  --prefix=/opt/rust --disable-ldconfig
+rm -rf "/tmp/rust-${RUST_VERSION}-${RUST_ARCH}-unknown-linux-gnu" /tmp/rust.tar.xz
 EOF
 
 # --- JDK 25 (Eclipse Temurin LTS) --------------------------------------------
