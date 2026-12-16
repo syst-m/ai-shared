@@ -58,6 +58,62 @@ rules:
     resources: ["*"]
     verbs: ["*"]
 ---
+# Cluster-scoped grants, as a separate ClusterRole bound by a ClusterRoleBinding.
+#
+# The 24 RoleBindings below can only grant *inside* their own namespace, so every
+# cluster-scoped resource stays Forbidden for this SA — verified from the pod:
+#   $ kubectl get clusterrole freeidp-controller
+#   Error from server (Forbidden): ... cannot get resource "clusterroles"
+#   in API group "rbac.authorization.k8s.io" at the cluster scope
+# A release that applies a ClusterRole + ClusterRoleBinding therefore prints two
+# Forbidden lines per apply, and `kubectl get ns` never works.
+#
+# Why a second role instead of binding `cmux-dev` a second way: a
+# ClusterRoleBinding has no namespace carve-out, so binding the `*/*/*` role above
+# at cluster scope would grant full control in kube-system too — the one thing the
+# per-namespace layout exists to prevent, and effectively cluster-admin. This role
+# lists its resources explicitly and writes only where a release needs to write.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: ade-sandbox-cluster-read
+  labels:
+    app.kubernetes.io/part-of: ade-sandbox
+rules:
+  # the ClusterRole and ClusterRoleBinding a release applies
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["clusterroles", "clusterrolebindings"]
+    verbs: ["get", "list", "watch", "create", "update", "patch"]
+  # the ClusterIssuer a release applies
+  - apiGroups: ["cert-manager.io"]
+    resources: ["clusterissuers"]
+    verbs: ["get", "list", "watch", "create", "update", "patch"]
+  # read-only: freeidp installs no CRDs; cert-manager / CNPG / prometheus-operator
+  # own the ones in this cluster, so the sandbox only needs to read them
+  - apiGroups: ["apiextensions.k8s.io"]
+    resources: ["customresourcedefinitions"]
+    verbs: ["get", "list", "watch"]
+  # also closes the gap the header documents: `namespaces` is cluster-scoped, so
+  # no RoleBinding can grant it. Read-only.
+  - apiGroups: [""]
+    resources: ["namespaces"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: ade-sandbox-cluster-read
+  labels:
+    app.kubernetes.io/part-of: ade-sandbox
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: ade-sandbox-cluster-read
+subjects:
+  - kind: ServiceAccount
+    name: cmux-dev
+    namespace: ade-sandbox
+---
 # One binding per namespace, all referencing the ClusterRole above. Every
 # namespace in the cluster except kube-system.
 apiVersion: rbac.authorization.k8s.io/v1
