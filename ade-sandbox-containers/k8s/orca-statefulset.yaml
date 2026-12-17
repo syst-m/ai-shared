@@ -38,9 +38,11 @@ spec:
       # land in a *writable* directory — the CLIs write state (sessions, history,
       # ~/.claude.json) alongside them, and the Orca runtime installs its own
       # hooks into ~/.claude/settings.json, so a read-only ConfigMap mount
-      # straight onto ~/.claude breaks them. emptyDir + copy-if-absent keeps
-      # them writable, and "if absent" means a real home-dir volume (later) wins
-      # over the seeded default instead of being clobbered by it.
+      # straight onto ~/.claude breaks them. copy-if-absent keeps them writable,
+      # and "if absent" means a real home-dir volume wins over the seeded default
+      # instead of being clobbered by it — now literally the case for ~/.claude
+      # (workspace PVC, subPath claude-home), while ~/.codex is still the
+      # emptyDir this comment was written for.
       initContainers:
         - name: seed-agent-config
           image: 10.10.111.134:5000/ade-sandbox/orca:latest
@@ -73,8 +75,12 @@ spec:
               readOnly: true
             - name: codex-config
               mountPath: /home/orca/.codex
-            - name: claude-config
+            # The same PVC the orca container mounts at ~/.claude, so the seed runs
+            # against the real persistent directory and the copy-if-absent write
+            # survives instead of dying with the init container's own layer.
+            - name: workspace
               mountPath: /home/orca/.claude
+              subPath: claude-home
       containers:
         - name: orca
           image: 10.10.111.134:5000/ade-sandbox/orca:latest
@@ -122,16 +128,23 @@ spec:
           envFrom:
             - configMapRef:
                 name: ade-agent-env
-          # Only ~/workspace is persistent (see README: everything under $HOME
-          # outside workspace is ephemeral and resets with the pod). ~/.codex
-          # and ~/.claude are emptyDir-backed and reseeded each pod start.
+          # ~/workspace and ~/.claude are persistent — one PVC, two mount paths.
+          # ~/.codex stays an emptyDir, seeded by the init container.
           volumeMounts:
             - name: workspace
               mountPath: /home/orca/workspace
             - name: codex-config
               mountPath: /home/orca/.codex
-            - name: claude-config
+            # The same PVC, second mount path: the PVC root is ~/workspace and
+            # claude-home/ holds the home-dir state, so Claude Code's transcripts
+            # (~/.claude/projects/<cwd-slug>/*.jsonl) survive a pod replacement and
+            # `claude --continue` can resume them. Mounting one volume twice avoids
+            # a second volumeClaimTemplate — that field is immutable, so adding one
+            # needs the StatefulSet deleted with --cascade=orphan and re-applied,
+            # while volumeMounts are mutable and a plain rollout picks this up.
+            - name: workspace
               mountPath: /home/orca/.claude
+              subPath: claude-home
             # Claude Code reads ~/.mcp.json as user-scoped MCP config, on top of
             # any .mcp.json in an opened project root. Mounted as a single file
             # (subPath) rather than seeded by the init container, because a bare
@@ -144,10 +157,11 @@ spec:
             # k8s/claude-config.yaml (generated from the laptop's ~/.claude by
             # k8s/sync-claude-config.sh). Same pair the cmux pod mounts.
             #
-            # subPath mounts, like .mcp.json above: ~/.claude is an emptyDir, so
-            # mounting a ConfigMap over the whole directory would hide the seeded
-            # settings.json and the Orca runtime's own hook edits. Both files are
-            # read-only by nature — Claude Code reads them, never writes.
+            # subPath mounts, like .mcp.json above: ~/.claude is a volume (the
+            # workspace PVC), so mounting a ConfigMap over the whole directory
+            # would hide the seeded settings.json, the Orca runtime's own hook
+            # edits, and the persisted transcripts. Both files are read-only by
+            # nature — Claude Code reads them, never writes.
             - name: claude-user-config
               mountPath: /home/orca/.claude/CLAUDE.md
               subPath: CLAUDE.md
@@ -197,8 +211,9 @@ spec:
             name: ade-agent-files
         - name: codex-config
           emptyDir: {}
-        - name: claude-config
-          emptyDir: {}
+        # claude-config used to be an emptyDir here. It is now the workspace PVC
+        # mounted at subPath claude-home (see volumeMounts). No separate volume
+        # entry is needed: one volume may be mounted at several paths.
         # Projects just the one key, renamed: mcp.json -> .mcp.json.
         - name: mcp-config
           configMap:

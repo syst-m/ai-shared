@@ -98,11 +98,14 @@ valid env var name — kubelet skips it with an `InvalidVariableNames` warning.
 Three mechanisms, and picking the wrong one silently loses the file:
 
 - **`codex-config.toml` and `claude-settings.json` are copied** by the
-  `seed-agent-config` initContainer into `~/.codex` and `~/.claude`. Those are
-  `emptyDir` volumes, so the copies are writable (the CLIs write session state
-  next to their settings, and Orca injects its own hooks into `settings.json` at
-  runtime — a read-only ConfigMap mount on `~/.claude` breaks both) and the
-  copy-if-absent test lets a real home-dir volume win later.
+  `seed-agent-config` initContainer into `~/.codex` and `~/.claude`. Both targets
+  are writable, so the copies take (the CLIs write session state next to their
+  settings, and Orca injects its own hooks into `settings.json` at runtime — a
+  read-only ConfigMap mount on `~/.claude` breaks both), and the copy-if-absent
+  test means an existing file always wins over the seeded default. `~/.codex` is
+  an `emptyDir`; `~/.claude` is the workspace PVC mounted at `subPath:
+  claude-home`, so what the CLI writes there — transcripts, history — outlives the
+  pod ([Storage](#storage)).
 - **`mcp.json` is mounted**, not copied: each StatefulSet projects that one key as
   `~/.mcp.json` via `volumeMounts.subPath`. Claude Code reads `~/.mcp.json` as
   user-scoped MCP config, on top of any `.mcp.json` in an opened project root.
@@ -111,10 +114,11 @@ Three mechanisms, and picking the wrong one silently loses the file:
   is discarded the moment it exits. Only paths that are themselves volumes
   (emptyDir, PVC, ConfigMap, `subPath`) are shared with the main container.
 - **`CLAUDE.md` and `rules.md` are subPath-mounted**, one file each, from
-  `claude-config.yaml`. They sit inside the `~/.claude` emptyDir, so a copy would
+  `claude-config.yaml`. They sit inside the `~/.claude` volume, so a copy would
   also have worked — but a subPath mount keeps them byte-identical to the laptop
   file and can't be edited into drift by a running CLI. Mounting the ConfigMap
-  over the whole `~/.claude` instead would hide the seeded `settings.json`.
+  over the whole `~/.claude` instead would hide the seeded `settings.json` and the
+  persisted transcripts.
 - **The agent library is mounted as a directory** at `~/.claude/agents`, which is
   where Claude Code discovers subagents. A directory mount rather than nine
   per-file subPaths on purpose: kubelet syncs ConfigMap *directory* mounts into a
@@ -206,22 +210,45 @@ without an explicit `metadata.namespace` silently lands in `default`.
 ## Storage
 
 `volumeClaimTemplates` on StorageClass `iscsi-ext4` (default class, `ReadWriteOnce`,
-`allowVolumeExpansion: true`), 120Gi each, mounted at `~/workspace` only.
+`allowVolumeExpansion: true`), 120Gi each. Each StatefulSet has **one** template,
+but each pod mounts it twice:
 
-Two consequences worth knowing:
+| Mount path | Source |
+|---|---|
+| `~/workspace` | the PVC, bare |
+| `~/.claude` | the same PVC, `subPath: claude-home` |
+
+Worth knowing:
 
 - **`reclaimPolicy: Delete`.** Deleting a PVC destroys the volume and everything
-  in it. `kubectl delete pvc workspace-0-... -n ade-sandbox` is not reversible.
-  Scaling the StatefulSet to 0 keeps the PVC; deleting the StatefulSet does not.
-- **Everything outside `~/workspace` is ephemeral.** `$HOME/.config`, `$HOME/.npm`,
-  shell history, `go install` output, and `$HOME/.ssh` are on the container's
-  writable layer and reset on every pod replacement. In particular:
+  in it. `kubectl delete pvc workspace-cmux-dev-0 -n ade-sandbox` is not
+  reversible. Scaling the StatefulSet to 0 keeps the PVC; deleting the StatefulSet
+  does not — and since `~/.claude` now lives on that PVC, so do the transcripts.
+- **Claude Code sessions survive a pod rotation.** They did not used to. `~/.claude`
+  was an `emptyDir` on the node's root disk, so every rollout silently destroyed
+  the session history while the repo those sessions describe sat safely on the PVC
+  one directory away — `claude --continue` came back empty, which is a rough way to
+  learn that a 1200-line transcript was never on the disk you thought it was on.
+  Claude keys transcripts by cwd slug
+  (`~/.claude/projects/-home-cmux-workspace-git-ai-shared/*.jsonl`), so persisting
+  the repo without persisting `~/.claude` was half a backup. The fix is the
+  `subPath` mount above rather than a second `volumeClaimTemplate`: that field is
+  **immutable**, so adding one needs `kubectl delete sts --cascade=orphan` plus a
+  re-apply, while `volumeMounts` are mutable and a plain `kubectl apply` rolls it
+  out. The first rollout after the change was therefore also its test — a
+  pre-staged transcript was confirmed still present afterwards.
+- **Everything else outside `~/workspace` is still ephemeral.** `$HOME/.config`,
+  `$HOME/.npm`, shell history, `go install` output, and `$HOME/.ssh` are on the
+  container's writable layer and reset on every pod replacement. In particular:
   - Orca's profile and paired-device state reset on restart — re-pair after a rollout.
-  - cmux regenerates its sshd host key, so clear the stale entry afterwards:
-    `ssh-keygen -R '[10.10.111.139]:2222'`
+  - cmux's sshd host key is *not* regenerated any more; it comes from the
+    `cmux-ssh-host-key` Secret. The `ssh-keygen -R '[10.10.111.139]:2222'` ritual
+    now only applies on a cluster without that Secret, where the entrypoint falls
+    back to generating a throwaway key.
 
-  If either becomes annoying, the fix is a second small `volumeClaimTemplate`
-  mounted at `$HOME/.config` (or `.ssh`) rather than moving the whole home dir.
+  If `.config` or `.npm` become annoying, the same trick extends — mount the
+  workspace PVC at `~/.config` with `subPath: dot-config` instead of adding a
+  template.
 
 `fsGroup: 1000` on the pod makes kubelet chown the freshly-formatted ext4 volume,
 otherwise the uid-1000 service user cannot write to a new volume.

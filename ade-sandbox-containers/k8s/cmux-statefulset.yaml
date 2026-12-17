@@ -44,9 +44,11 @@ spec:
       # Seeds ~/.codex and ~/.claude from the ConfigMap. The config files must
       # land in a *writable* directory — the CLIs write state (sessions, history,
       # ~/.claude.json) alongside them, so mounting the ConfigMap read-only
-      # straight onto ~/.claude breaks them. emptyDir + copy-if-absent keeps them
-      # writable, and the "if absent" test means a real home-dir volume (later)
-      # wins over the seeded default instead of being clobbered by it.
+      # straight onto ~/.claude breaks them. copy-if-absent keeps them writable,
+      # and the "if absent" test means a real home-dir volume wins over the seeded
+      # default instead of being clobbered by it — which is now literally the case
+      # for ~/.claude (workspace PVC, subPath claude-home), while ~/.codex is
+      # still the emptyDir this comment was originally written for.
       initContainers:
         - name: seed-agent-config
           image: 10.10.111.134:5000/ade-sandbox/cmux:latest
@@ -79,8 +81,13 @@ spec:
               readOnly: true
             - name: codex-config
               mountPath: /home/cmux/.codex
-            - name: claude-config
+            # The same PVC the main container mounts at ~/.claude, so the seed
+            # runs against the real persistent directory: the copy-if-absent write
+            # lands on the PVC, and on the next pod the "if absent" test sees the
+            # settings.json that is already there instead of re-seeding it.
+            - name: workspace
               mountPath: /home/cmux/.claude
+              subPath: claude-home
       containers:
         - name: cmux
           image: 10.10.111.134:5000/ade-sandbox/cmux:latest
@@ -147,21 +154,33 @@ spec:
           envFrom:
             - configMapRef:
                 name: ade-agent-env
-          # Only ~/workspace is persistent. Note $HOME/.ssh is therefore
-          # ephemeral: the sshd host key is regenerated on every pod start, so
-          # clear the stale entry from your known_hosts after a rebuild:
+          # ~/workspace and ~/.claude are persistent — one PVC, two mount paths.
+          # $HOME/.ssh is not, but the sshd host key now comes from the
+          # cmux-ssh-host-key Secret (see the env block above), so the fingerprint
+          # is stable across pod restarts and no known_hosts cleanup is needed
+          # after a rollout. On a cluster without that Secret the entrypoint
+          # generates a throwaway key and the old ritual applies again:
           #   ssh-keygen -R '[10.10.111.139]:2222'
           #
-          # ~/.codex and ~/.claude are emptyDir-backed (seeded by the init
-          # container), so they also reset on pod replacement — see the note on
-          # home-dir persistence in k8s/README.md.
+          # ~/.claude is the workspace PVC mounted at subPath claude-home, so
+          # Claude Code's transcripts (~/.claude/projects/<cwd-slug>/*.jsonl)
+          # survive a pod replacement and `claude --continue` can resume them.
+          # ~/.codex stays an emptyDir, seeded by the init container.
           volumeMounts:
             - name: workspace
               mountPath: /home/cmux/workspace
             - name: codex-config
               mountPath: /home/cmux/.codex
-            - name: claude-config
+            # The same PVC, second mount path. The PVC root is ~/workspace, and
+            # claude-home/ holds the home-dir state. Mounting one volume twice —
+            # once bare, once via subPath — persists a home directory without
+            # adding a second PVC, which matters because spec.volumeClaimTemplates
+            # is immutable: a new template needs the StatefulSet deleted with
+            # --cascade=orphan and re-applied, while volumeMounts are mutable and
+            # a plain rollout picks this up.
+            - name: workspace
               mountPath: /home/cmux/.claude
+              subPath: claude-home
             # Claude Code reads ~/.mcp.json as user-scoped MCP config, on top of
             # any .mcp.json in an opened project root. Mounted as a single file
             # (subPath) rather than seeded by the init container, because a bare
@@ -176,9 +195,10 @@ spec:
             # global preferences — no NPU routing, no agent-library pointer —
             # and cannot spawn any of the named subagents.
             #
-            # subPath mounts, like .mcp.json above: ~/.claude is an emptyDir, so
-            # mounting a ConfigMap over the whole directory would hide the seeded
-            # settings.json and the CLI's own runtime state. Both files are
+            # subPath mounts, like .mcp.json above: ~/.claude is a volume (the
+            # workspace PVC), so mounting a ConfigMap over the whole directory
+            # would hide the seeded settings.json and the CLI's own persistent
+            # state (projects/, sessions/, history.jsonl). Both files are
             # read-only by nature — Claude Code reads them, never writes.
             - name: claude-user-config
               mountPath: /home/cmux/.claude/CLAUDE.md
@@ -243,8 +263,10 @@ spec:
             name: ade-agent-files
         - name: codex-config
           emptyDir: {}
-        - name: claude-config
-          emptyDir: {}
+        # claude-config used to be an emptyDir here. It is now the workspace PVC
+        # mounted at subPath claude-home (see volumeMounts) — the reason Claude
+        # Code transcripts survive a pod replacement. No separate volume entry is
+        # needed: one volume may be mounted at several paths in the same container.
         # Projects just the one key, renamed: mcp.json -> .mcp.json.
         - name: mcp-config
           configMap:
