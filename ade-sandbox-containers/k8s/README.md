@@ -23,7 +23,21 @@ k8s/
   claude-config.yaml       # claude-user-config (CLAUDE.md, rules.md) + claude-agents
                            # (agents/*.md) + claude-skills (the skills library)
   orca-statefulset.yaml    # 1 replica, 120Gi iscsi-ext4 -> /home/orca/workspace
-  cmux-statefulset.yaml    # 1 replica, 4000m CPU / 16Gi, 120Gi iscsi-ext4 -> /home/cmux/workspace
+                           # and $HOME (the same PVC, subPath: home)
+  cmux-statefulset.yaml    # 1 replica, 4000m CPU / 16Gi, 120Gi iscsi-ext4 ->
+                           # /home/cmux/workspace and $HOME (subPath: home)
+  sessionctl.sh            # the preStop snapshot tool: writes workspace names,
+                           # cwds, agents and the argv each terminal was running
+                           # to $HOME/workspace/.cmux-sandbox/manifest.json on
+                           # the PVC
+  sessionctl.yaml          # the same script as ConfigMap sandbox-sessionctl
+                           # (regenerate from sessionctl.sh; the exec bit comes
+                           # from the StatefulSets' volume defaultMode)
+  sandbox-reconnect.sh     # reconnects the cmux sandbox as the "cmux-dev (k8s)"
+                           # cmux workspace: reaps phantom workspaces and stale
+                           # ssh control sockets, then attaches; --resume replays
+                           # the snapshot the pod left on its way out
+                           # (supersedes the manual cmux-sandbox-connect procedure)
   create-agent-secret.sh   # builds ade-agent-keys from ~/.zshrc + `gh auth token`
   create-host-key-secret.sh # builds cmux-ssh-host-key (stable sshd host keypair)
   sync-claude-config.sh    # regenerates claude-config.yaml from the laptop's ~/.claude
@@ -61,18 +75,35 @@ kubectl apply -f k8s/agent-config.yaml
 # this repo's .claude/skills (regenerates k8s/claude-config.yaml, then applies it)
 k8s/sync-claude-config.sh
 
+# the preStop snapshot tool. A ConfigMap rather than a Dockerfile COPY so the
+# resume logic can be fixed and rolled out without rebuilding either image;
+# both StatefulSets mount it at /opt/sandbox/sessionctl.sh, so it must exist
+# before they do.
+#
+# sessionctl.yaml is GENERATED — the sessionctl.sh key is the script verbatim,
+# indented four spaces. Re-run the pair below after every edit to the script:
+# the ConfigMap is the only thing the pods ever see, so editing the script alone
+# changes nothing in the cluster. (Lines 1-29 are the prose preamble; the body
+# is regenerated wholesale, so the two ranges never overlap.)
+{ sed -n '1,29p' k8s/sessionctl.yaml; \
+  sed -e 's/^/    /' -e 's/ *$//' k8s/sessionctl.sh; } > /tmp/sessionctl.yaml \
+  && mv /tmp/sessionctl.yaml k8s/sessionctl.yaml
+kubectl apply -f k8s/sessionctl.yaml
+
 kubectl apply -f k8s/rbac.yaml             # must precede cmux-statefulset.yaml
 kubectl apply -f k8s/orca-statefulset.yaml -f k8s/cmux-statefulset.yaml
 kubectl -n ade-sandbox get pods -w
 ```
 
-`rbac.yaml` before `cmux-statefulset.yaml`: the pod names `serviceAccountName:
-cmux-dev`, and a pod whose SA doesn't exist yet stays stuck in
-`CreateContainerConfigError` until it does.
+Two ordering rules, same failure mode — a pod whose referenced object doesn't exist
+yet is `CreateContainerConfigError` until it does: `rbac.yaml` before
+`cmux-statefulset.yaml` (the pod names `serviceAccountName: cmux-dev`), and
+`sessionctl.yaml` before either StatefulSet (their `preStop` hook execs
+`/opt/sandbox/sessionctl.sh` from ConfigMap `sandbox-sessionctl`).
 
 ## Agent credentials and config
 
-The agent CLIs (`claude`, `codex`, `gh`) get their settings from eight objects, and
+The agent CLIs (`claude`, `codex`, `gh`) get their settings from nine objects, and
 the split is deliberate:
 
 | Object | Holds | Consumed by |
@@ -84,6 +115,7 @@ the split is deliberate:
 | ConfigMap `claude-user-config` | `CLAUDE.md`, `rules.md` — user-level Claude memory and the agent routing layer | subPath-mounted at `~/.claude/CLAUDE.md` and `~/.claude/rules.md` |
 | ConfigMap `claude-agents` | the agent library (`architect.md`, `debugger.md`, `deep-coder.md`, …) | mounted at `~/.claude/agents` |
 | ConfigMap `claude-skills` | the skills library — `SKILL.md` plus each skill's scripts/data, merged from the laptop's `~/.claude/skills` and this repo's `.claude/skills` | mounted at `~/.claude/skills` |
+| ConfigMap `sandbox-sessionctl` | `sessionctl.sh` — the preStop snapshot tool, generated from `k8s/sessionctl.sh` | `exec`ed by both StatefulSets' `preStop` hook at `/opt/sandbox/sessionctl.sh` |
 | ServiceAccount `cmux-dev` (+ ClusterRole/RoleBindings) | the pod's k8s identity | `serviceAccountName` on cmux only |
 
 No secret value is committed to this repo — the StatefulSets reference the Secret by
@@ -95,24 +127,27 @@ valid env var name — kubelet skips it with an `InvalidVariableNames` warning.
 
 ### How each file reaches `$HOME`
 
-Three mechanisms, and picking the wrong one silently loses the file:
+Five mechanisms, and picking the wrong one silently loses the file:
 
 - **`codex-config.toml` and `claude-settings.json` are copied** by the
   `seed-agent-config` initContainer into `~/.codex` and `~/.claude`. Both targets
   are writable, so the copies take (the CLIs write session state next to their
   settings, and Orca injects its own hooks into `settings.json` at runtime — a
   read-only ConfigMap mount on `~/.claude` breaks both), and the copy-if-absent
-  test means an existing file always wins over the seeded default. `~/.codex` is
-  an `emptyDir`; `~/.claude` is the workspace PVC mounted at `subPath:
-  claude-home`, so what the CLI writes there — transcripts, history — outlives the
-  pod ([Storage](#storage)).
+  test means an existing file always wins over the seeded default. Neither target
+  is an `emptyDir` any more: `~/.codex` and `~/.claude` both sit under the home
+  dir, which is the workspace PVC mounted at `subPath: home`, so what the CLIs
+  write there — codex sessions and `session_index.jsonl`, Claude transcripts and
+  history — outlives the pod ([Storage](#storage)).
 - **`mcp.json` is mounted**, not copied: each StatefulSet projects that one key as
   `~/.mcp.json` via `volumeMounts.subPath`. Claude Code reads `~/.mcp.json` as
   user-scoped MCP config, on top of any `.mcp.json` in an opened project root.
-  A `cp` to a bare `$HOME` path would not work — a bare path is not a volume, so
-  the initContainer's copy lands on the init container's own filesystem layer and
-  is discarded the moment it exits. Only paths that are themselves volumes
-  (emptyDir, PVC, ConfigMap, `subPath`) are shared with the main container.
+  A `cp` would now persist — the home dir itself is the PVC at `subPath: home` —
+  but the subPath mount keeps the file byte-identical to the ConfigMap,
+  read-only, and unable to be edited into drift by a running CLI. It is also
+  what worked before `$HOME` became a volume, when a copy to a bare `$HOME`
+  path landed on the init container's own filesystem layer and was discarded
+  the moment it exits.
 - **`CLAUDE.md` and `rules.md` are subPath-mounted**, one file each, from
   `claude-config.yaml`. They sit inside the `~/.claude` volume, so a copy would
   also have worked — but a subPath mount keeps them byte-identical to the laptop
@@ -216,14 +251,21 @@ but each pod mounts it twice:
 | Mount path | Source |
 |---|---|
 | `~/workspace` | the PVC, bare |
-| `~/.claude` | the same PVC, `subPath: claude-home` |
+| `~` (the whole home dir) | the same PVC, `subPath: home` |
+
+Nothing else is mounted. `~/.claude`, `~/.codex`, `~/.config`, `~/.npm` and
+`~/.ssh` all live inside `$HOME` and so ride on the PVC; the only things layered on
+top of those two mounts are single-file and directory ConfigMap mounts
+(`~/.mcp.json`, `~/.claude/CLAUDE.md`, `~/.claude/rules.md`, `~/.claude/agents`,
+`~/.claude/skills`) and `/opt/sandbox/sessionctl.sh`. There is not one `emptyDir`
+left in either StatefulSet.
 
 Worth knowing:
 
 - **`reclaimPolicy: Delete`.** Deleting a PVC destroys the volume and everything
   in it. `kubectl delete pvc workspace-cmux-dev-0 -n ade-sandbox` is not
   reversible. Scaling the StatefulSet to 0 keeps the PVC; deleting the StatefulSet
-  does not — and since `~/.claude` now lives on that PVC, so do the transcripts.
+  does not — and since the home dir now lives on that PVC, so do the transcripts.
 - **Claude Code sessions survive a pod rotation.** They did not used to. `~/.claude`
   was an `emptyDir` on the node's root disk, so every rollout silently destroyed
   the session history while the repo those sessions describe sat safely on the PVC
@@ -232,36 +274,140 @@ Worth knowing:
   Claude keys transcripts by cwd slug
   (`~/.claude/projects/-home-cmux-workspace-git-ai-shared/*.jsonl`), so persisting
   the repo without persisting `~/.claude` was half a backup. The fix is the
-  `subPath` mount above rather than a second `volumeClaimTemplate`: that field is
-  **immutable**, so adding one needs `kubectl delete sts --cascade=orphan` plus a
-  re-apply, while `volumeMounts` are mutable and a plain `kubectl apply` rolls it
-  out. The first rollout after the change was therefore also its test — a
-  pre-staged transcript was confirmed still present afterwards.
-- **Everything else outside `~/workspace` is still ephemeral.** `$HOME/.config`,
-  `$HOME/.npm`, shell history, `go install` output, and `$HOME/.ssh` are on the
-  container's writable layer and reset on every pod replacement. In particular:
-  - Orca's profile and paired-device state reset on restart — re-pair after a rollout.
+  `$HOME` mount above (`subPath: home`) rather than a second `volumeClaimTemplate`:
+  that field is **immutable**, so adding one needs `kubectl delete sts
+  --cascade=orphan` plus a re-apply, while `volumeMounts` are mutable and a plain
+  `kubectl apply` rolls it out. The first rollout after the change was therefore
+  also its test — a pre-staged transcript was confirmed still present afterwards.
+- **The whole home dir now persists** — `~/.claude`, `$HOME/.config`,
+  `$HOME/.npm`, shell history, `go install` output. The old `~/.claude` mount
+  (`subPath: claude-home`) covered exactly one directory, and `~/.ssh` and
+  `~/.codex` sat beside it as `emptyDir`s, so three contents of the home dir reset
+  on every pod replacement. Two corrections to an earlier version of this note,
+  because `~/.claude.json` is a *sibling* of `~/.claude` rather than a directory
+  inside it. It was described here as stranded on the writable layer, then
+  described as nonexistent — and it was absent from orca-dev-0, but only because
+  that home dir had never run an agent: `~/.claude/projects` and
+  `~/.claude/sessions` did not exist either. One `claude -p` run created
+  `-rw------- 811 bytes` at `$HOME/.claude.json` plus `~/.claude/{projects,
+  sessions,state,backups,plugins,session-env}`. So the file is written, it does
+  sit at `$HOME`, and the only reason it survives a pod replacement is that
+  `$HOME` itself is the volume. Mounting the PVC at `$HOME` is what covers
+  everything under the home dir in one edit.
+- **`~/.codex` and `~/.ssh` stopped being `emptyDir`s.** `~/.codex` first, and the
+  old rationale was backwards: it holds codex sessions and `session_index.jsonl`,
+  which is history, not "drift without history". `~/.ssh` is the one that mattered,
+  and it broke loudly: the kubelet creates an `emptyDir` owned by **root** with
+  group `fsGroup` and mode `2777`, and the cmux entrypoint runs
+  `chmod 700 "$HOME/.ssh"` under `set -eu`. uid 1000 is not the owner, chmod fails
+  with `EPERM`, and the container dies before sshd ever listens — cmux-dev-0 sat in
+  `CrashLoopBackOff` on precisely that line. A `|| true` in the entrypoint would
+  have stopped the crash but left the directory `2777`, which sshd's StrictModes
+  then rejects, so the fix belongs in the spec: the mount is gone and `~/.ssh` is
+  PVC-backed like the rest of `$HOME`. The known cost is that the entrypoint's
+  unguarded `>>` now appends the public key once per boot to a persistent
+  `authorized_keys`; sshd authenticates on the first matching line, so the
+  duplicates are inert and `sort -u ~/.ssh/authorized_keys` tidies them. In
+  particular:
+  - Orca's profile and paired-device state used to reset on every rollout —
+    re-pair was the ritual. They live under `$HOME`, so they now survive it;
+    anything an image writes *outside* `$HOME` would still reset.
   - cmux's sshd host key is *not* regenerated any more; it comes from the
     `cmux-ssh-host-key` Secret. The `ssh-keygen -R '[10.10.111.139]:2222'` ritual
     now only applies on a cluster without that Secret, where the entrypoint falls
-    back to generating a throwaway key.
-
-  If `.config` or `.npm` become annoying, the same trick extends — mount the
-  workspace PVC at `~/.config` with `subPath: dot-config` instead of adding a
-  template.
+    back to generating a throwaway key. `k8s/sandbox-reconnect.sh` automates that
+    much of the ritual (and more) when reconnecting from the macOS side.
 
 `fsGroup: 1000` on the pod makes kubelet chown the freshly-formatted ext4 volume,
 otherwise the uid-1000 service user cannot write to a new volume.
 
+## Session snapshots and resume
+
+Persisting the home dir keeps the transcripts, but a transcript is not a *session*:
+after a pod is replaced, every terminal the sandbox had is simply gone, and nothing
+on the mac side knows what was running in it. Each StatefulSet therefore carries a
+`preStop` hook:
+
+```yaml
+lifecycle:
+  preStop:
+    exec:
+      command: ["/bin/sh", "-c", "/opt/sandbox/sessionctl.sh snapshot || true"]
+```
+
+`preStop` runs **before** SIGTERM, so the cmux server is still alive when it
+enumerates terminals — the only moment workspace names, cwds, agents and the
+running argv are all readable. `sessionctl.sh` writes the result to
+`$HOME/workspace/.cmux-sandbox/manifest.json` on the PVC:
+
+```json
+{"version": 1, "pod": "cmux-dev-0", "saved_at": "2026-12-17T10:41:00Z",
+ "backend": "cmux-tui",
+ "session": {"id": "…", "name": "cmux"},
+ "terminals": [{"id": "term_…", "workspace": "cmux-dev", "cwd": "/home/cmux/…",
+                "agent": "claude", "agent_session": "…",
+                "argv": ["/home/cmux/.local/share/cmux-tui/shims/claude",
+                         "--resume", "…"]}]}
+```
+
+Notes on how it works:
+
+- **The backend is chosen by what the binary offers, not by pod name.** A
+  `cmux-tui` on `PATH` or at any of the three install paths gives the rich backend
+  (`session list --json`, per-selector `session <sel> snapshot --json`,
+  `agent list --json`); otherwise it falls back to enumerating the process table
+  and the agent state directories (`~/.claude/sessions/`, `~/.codex/sessions/`,
+  `~/.local/share/opencode/`). Orca has no `cmux-tui`, so it gets the fallback.
+- **Sockets are found by scanning `/proc/*/cmdline`** for `--mux-socket`, falling
+  back to `/tmp/cmux-tui-$(id -u)/cmux.sock`. Never `ps`: it truncates argv, which
+  is exactly where the socket argument lives.
+- **The hook cannot block termination.** `sessionctl.sh` bounds its own server stop
+  with `timeout 10`, `|| true` swallows a failure at the hook level, and the script
+  exits 0 even on a partial manifest. The whole thing must fit inside
+  `terminationGracePeriodSeconds` — 30 on cmux, 60 on Orca.
+- **It is a ConfigMap, not a `Dockerfile COPY`.** Resume logic can then be fixed
+  and rolled out without rebuilding either image, which matters most the first few
+  times, before the feature has ever run in a pod. `k8s/sessionctl.yaml` is
+  generated from `k8s/sessionctl.sh` (the script is indented under
+  `data.sessionctl.sh: |`); the exec bit comes from `defaultMode: 0755` on the
+  volume, because a ConfigMap key's mode is a *volume* property.
+
+`k8s/sandbox-reconnect.sh --resume` reads that manifest back over the same ssh path
+its auth probe uses and relaunches each recorded terminal in the sandbox's own
+workspace:
+
+```sh
+k8s/sandbox-reconnect.sh --resume
+```
+
+The replay runs **on the sandbox**, not on the mac: the recorded argv are sandbox
+paths, and `--on-exit` exists only in `cmux-tui` (the app's `cmux` CLI has no `run`
+subcommand at all). Each terminal is relaunched with
+`cmux-tui workspace <name> run --on-exit keep -- <argv…>`. It is strictly additive —
+without `--resume` the script behaves exactly as it did before — and every failure
+mode is non-fatal: no manifest, no `cmux-tui` in the sandbox, no `jq` on the mac, or
+a terminal whose argv was empty (the snapshot caught it before anything started in
+it) are each reported and skipped, never a `die()`.
+
 ## Connecting
 
 ```sh
-# cmux: from the macOS app
-cmux ssh -p 2222 cmux@10.10.111.139
+# cmux: from the macOS app (or scripted — k8s/sandbox-reconnect.sh does the
+# full reconnect: pod/port checks, host-key and key-auth verification, phantom
+# workspace + stale ssh control socket reaping, attach, verify)
+k8s/sandbox-reconnect.sh            # or: cmux ssh -p 2222 cmux@10.10.111.139
+
+# after a pod was replaced and you want its terminals back: replay the
+# preStop snapshot the dying pod wrote to the PVC (see above)
+k8s/sandbox-reconnect.sh --resume
 
 # Orca: read the ready contract (pairing URL, version) from the pod log
 kubectl -n ade-sandbox logs orca-dev-0 | head -5
 ```
+
+`--resume` is the flag to reach for after *any* rollout, not just a crash: the hook
+runs on every termination, graceful or not, so the manifest is always the state the
+sandbox had immediately before it went away.
 
 In-cluster DNS for the pods themselves:
 `orca-dev-0.orca-dev.ade-sandbox.svc.cluster.local`,
@@ -333,6 +479,10 @@ vars to a real session, so `exec` and `ssh` can disagree (see the sshd note abov
 ```sh
 ssh -p 2222 cmux@10.10.111.139 '
   ls -l ~/.mcp.json ~/.claude/settings.json ~/.codex/config.toml
+  ls -ld ~/.ssh                        # drwx------ uid 1000 — not the root-owned
+                                       # 2777 emptyDir it used to be
+  ls -l ~/workspace/.cmux-sandbox/manifest.json # the preStop snapshot; absent
+                                       # until the pod has been terminated once
   gh auth status                       # "Logged in ... (GH_TOKEN)"
   kubectl get pods -n ade-sandbox      # works via the cmux-dev SA token
   kubectl auth can-i get pods -n monitoring    # yes — full control outside kube-system
