@@ -40,8 +40,8 @@ There is no way to replace Sonos's own *firmware* with open software — the spe
 ### Step 1 — Install the operating system (20 minutes)
 
 1. On your computer, download [Raspberry Pi Imager](https://www.raspberrypi.com/software/) (free, official).
-2. Insert the microSD card, open Imager, choose **"Raspberry Pi OS (64-bit)"**, select your Pi model, and click Write.
-3. In Imager's settings (the gear), **set a hostname** (e.g. `musicserver`), enable **SSH**, and set a username/password you'll remember. Write the password on paper. (If you skip the username, Raspberry Pi OS's default user is `pi`.)
+2. Insert the microSD card, open Imager, select your Pi model, choose **"Raspberry Pi OS (64-bit)"**, and click Write.
+3. Current Imager prompts for a hostname, username, and password right after you pick the OS (older versions use the gear icon for this). Set a hostname (e.g. `musicserver`), enable **SSH**, and set a username/password you'll remember. Write the password on paper. (If you skip the username, Raspberry Pi OS's default user is `pi`.)
 4. When it finishes, put the card in the Pi, connect power (and Ethernet if you have it), and wait ~1 minute for it to boot.
 
 ### Step 2 — Log in (5 minutes)
@@ -54,17 +54,17 @@ In your terminal, type:
 ssh yourusername@musicserver.local
 ```
 
-Type the password you set. You're now typing commands *to the Pi*. The `.local` address works via **mDNS**, a local address book that modern systems (Windows 10+, macOS, Linux) support out of the box.
+Type the password you set. You're now typing commands *to the Pi*. The `.local` address works via **mDNS**, a local address book that modern systems support (Windows 10+, macOS; on Linux it's provided by Avahi, which Raspberry Pi OS includes).
 
 ### Step 3 — Install Docker (5 minutes)
 
 Docker is the standard way to package and run server apps — think "an app-store format that works on any Linux." Docker runs apps as **containers** (self-contained app packages); the **image** is the downloadable file a container is built from. One command installs Docker:
 
 ```
-curl -fsSL https://get.docker.com | sh
+curl -fsSL https://get.docker.com | sudo sh
 ```
 
-This pipes Docker's official install script ([docs](https://docs.docker.com/engine/install/)) into your shell — it runs as-is; the link lets you inspect it first.
+This pipes Docker's official install script ([docs](https://docs.docker.com/engine/install/)) into your shell as administrator (`sudo`) — it runs as-is; the link lets you inspect it first.
 
 **Important:** this adds your user to the `docker` group, but group changes only take effect at the next login. Type `exit`, log back in with the `ssh` command above, *then* continue — otherwise every `docker` command will say `permission denied`. (Alternatively, prefix docker commands with `sudo`.)
 
@@ -92,7 +92,7 @@ What this does, line by line:
 
 1. Open `http://musicserver.local:8095` in any browser (port 8095 is MA's built-in web page).
 2. Add a **player provider**: choose **Sonos**, and MA will list the Sonos speakers on your network. (Remember the UPnP switch from Section 1 — this is where it matters.)
-3. Add a **music provider**: start with **Local files** (point it at the folder you mounted), then optionally connect Spotify/Tidal/etc. — each service keeps its own login.
+3. Add a **music provider**: start with **Local files** — enter `/data/music_1` as the path (that's how the container sees your `~/Music` folder from Step 4). Then optionally connect Spotify/Tidal/etc. — each service keeps its own login.
 4. Pick a speaker and press play. The queue now lives on the Pi. **You control playback from Music Assistant's app or web page from now on; the Sonos app keeps working for its own features (room setup, Trueplay, alarms).**
 
 **Getting your music into `~/Music`:** from a terminal, copy files directly — `scp song.mp3 yourusername@musicserver.local:~/Music/` — or, for drag-and-drop from Windows, install Samba (`sudo apt install samba` and share `~/Music`). Start with a few albums; you can bulk-copy later.
@@ -125,7 +125,7 @@ If you want the Pi to run the **whole smart home** (lights, sensors, *and* Sonos
 
 ## 4. Alternative B — Roon Server on the Pi
 
-[Roon](https://roon.app/) is the premium commercial option: a music server + gorgeous browser + streaming, and Sonos speakers appear in Roon as high-quality outputs via **RAAT** (Roon's own high-quality streaming protocol). Roon runs on Raspberry Pi 3/4/5 (see [Roon's download page](https://roon.app/downloads)). It costs real money (~$15/month or ~$830 lifetime — see [roon.app/pricing](https://roon.app/pricing)), and a Pi 4/5 is the minimum for comfortable use.
+[Roon](https://roon.app/) is the premium commercial option: a music server + gorgeous browser + streaming, and Sonos speakers appear in Roon as high-quality outputs via **RAAT** (Roon's own high-quality streaming protocol). Roon runs on Raspberry Pi 3/4/5 (see [Roon's download page](https://roon.app/downloads)), though a Pi 4 or 5 is recommended for comfortable use. It costs real money (~$15/month or ~$830 lifetime — see [roon.app/pricing](https://roon.app/pricing)).
 
 **Choose this if:** you're an audiophile who'd pay for polish. **Otherwise:** MA does 90% of it free.
 
@@ -164,7 +164,7 @@ These pair beautifully with Music Assistant (use MA for the library, SoCo for cu
 | `docker` says `permission denied` | Group membership needs a re-login | `exit`, ssh back in (Step 3) |
 | Something's wrong and you don't know what | — | `docker logs music_assistant` — the standard first look at any Docker app |
 | Old Sonos speaker not supported by modern apps | Speaker is on **S1** (the older software generation, no longer receiving new features) while apps target **S2** | Check [Sonos' support site](https://support.sonos.com/en-us/) for your model's generation; SoCo supports both generations; Roon's RAAT needs S2 |
-| Static IP changes break `musicserver.local` | mDNS (`*.local`) doesn't cross all routers | Reserve a fixed IP for the Pi in the router and use the IP instead of the hostname |
+| Can't reach the Pi by name from some devices | mDNS (`*.local`) doesn't cross all routers/subnets | Reserve a fixed IP for the Pi in the router and use the IP instead of the hostname |
 
 ## 8. Citations
 
@@ -178,6 +178,7 @@ These pair beautifully with Music Assistant (use MA for the library, SoCo for cu
 8. Raspberry Pi Imager — https://www.raspberrypi.com/software/
 9. Sonos support (S1/S2 generations) — https://support.sonos.com/en-us/
 10. Vinylemulator — https://github.com/hankhank10/vinylemulator · USB turntables: https://github.com/basdp/USB-Turntables-to-Sonos-with-RPi · AirConnect: https://github.com/pwt/docker-airconnect-arm · Touch controller: https://github.com/Villarrealized/sonos-pi-controller
+11. Open Home Foundation — https://www.openhomefoundation.org/ · Windows Terminal — https://apps.microsoft.com/detail/9N0DX20HK701 · PuTTY — https://www.putty.org/
 
 ---
 
