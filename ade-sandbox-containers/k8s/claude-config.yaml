@@ -3,15 +3,34 @@ data:
   CLAUDE.md: |
     # Global Claude preferences
 
-    ## Global agent library — see `~/.claude/rules.md`
+    ## Global agent library — `~/.claude/rules.md` is the full spec
 
-    A user-level agent library lives in `~/.claude/agents/`: **deep-coder, reviewer,
-    second-opinion, architect** (the core build/check loop) plus **explorer, planner, debugger,
-    security-reviewer, researcher**. `~/.claude/rules.md` is the routing + governance layer —
-    which agent for which task, what each may touch (read-only vs writer), and when to spend an
-    NPU skill instead of main-model tokens. Delegate single-responsibility work to these agents
-    and keep only their conclusions in context; consult `rules.md` before doing multi-step work
-    yourself.
+    Nine user-level agents live in `~/.claude/agents/`. Four are the core build/check loop
+    (**deep-coder**, **reviewer**, **second-opinion**, **architect**); five cover the work around
+    it (**explorer**, **planner**, **debugger**, **security-reviewer**, **researcher**). Each has
+    one responsibility and the minimum tools for it: only `deep-coder` can write code, the other
+    eight are read-only, and none of them spawn sub-agents.
+
+    **Route the task to the agent — don't do it in the main session:**
+
+    | The task is… | Use |
+    |---|---|
+    | find files / symbols / usages | `explorer` |
+    | decide how to build it | `architect` |
+    | sequence the steps | `planner` |
+    | write or change the code | `deep-coder` |
+    | review a diff or PR | `reviewer` |
+    | challenge an answer, break a tie | `second-opinion` |
+    | root-cause a failure | `debugger` |
+    | audit auth / input / secrets / deps | `security-reviewer` |
+    | get version-accurate API docs | `researcher` |
+    | classify / score / yes-no over a fixed set | the `npu` router, not an agent |
+
+    Two rules the table can't express: **the main session must not edit files in place when
+    `deep-coder` owns the change**, and **whoever wrote the code never reviews it**. Delegation
+    is audited by `~/.claude/hooks/agent-trace.py` — run
+    `python3 ~/.claude/hooks/agent-trace.py --report` to see which agents fire and how often.
+    `rules.md` holds the detail: pipelines, tool policy, and the NPU pairing per agent.
 
     ## NPU (halogen-flash-server) — consult the `npu` skill first
 
@@ -113,6 +132,39 @@ data:
     4. **The NPU is an optimization, never a dependency.** If the endpoint is unreachable, the
        agent does the task directly (and says the NPU was down) — it never blocks on it.
 
+    ## Enforcement
+
+    Everything above this line is prose unless something checks it. Three things do.
+
+    **Routing lives in the `description`, not the body.** Claude matches a task against each
+    agent's frontmatter `description` to decide automatic delegation; the markdown body only
+    loads *after* the agent runs. So every `description` carries trigger phrases, negative
+    routing, and — for `explorer`, `planner`, `architect` — explicit disambiguation from the
+    built-in `Explore` and `Plan` agents, which would otherwise quietly win the same task. Edit
+    an agent's routing intelligence into the description or it will not route. `~/.claude/CLAUDE.md`
+    inlines the table above so it is loaded every session; this file is the detail behind it.
+
+    YAML gotcha: a `description` is a plain scalar, so a colon-space inside it — `Triggers: "do X"`
+    — breaks parsing. Write `Triggers — "do X"`.
+
+    **Delegation is measured.** `~/.claude/hooks/agent-trace.py` runs on `SubagentStart`,
+    `SubagentStop`, and `PostToolUse` (write tools only), appending one JSON line per row to
+    `~/.claude/.agent-trace/trace.jsonl`. It never blocks a call — it fails open. Read it:
+
+        python3 ~/.claude/hooks/agent-trace.py --report [N]   # last N days, all time by default
+
+    The report gives spawns per agent (and which ones never fired), the share of writes that were
+    agent-mediated rather than done in the main session, and review coverage — whether a session
+    that wrote code also ran a `reviewer`. That last one is the operational form of "whoever wrote
+    the code never reviews it." Run it after a week of real use: an agent that never fires is
+    either mis-described or doesn't need to exist.
+
+    **Writes pass through the decision gate.** `gate.conf`'s `GATE_TOOLS` was widened on
+    2026-12-16 from `Bash` alone to `Bash,Write,Edit,NotebookEdit`, so every code write is judged
+    alongside every shell command. It is currently `GATE_MODE=passive` — records without blocking.
+    `gate.py` renders a non-Bash subject as `Tool path`, which is why widening the list needed no
+    code change.
+
     ## Standard pipelines
 
     - **Build a feature**: `explorer` → `architect` → `planner` → `deep-coder` → `reviewer`
@@ -142,7 +194,7 @@ data:
   architect.md: |
     ---
     name: architect
-    description: Software architecture and design specialist. Designs systems, evaluates tradeoffs between approaches, and produces implementation blueprints. Use for design decisions and multi-component systems — "how should we build this," not for writing the code.
+    description: Read-only system design specialist. Use when deciding HOW something should be built — structure, boundaries, data flow, and the tradeoffs between 2-3 competing designs. Triggers — "design a...", "how should we structure...", "which architecture". Returns a blueprint, component breakdown, and build order. Don't use when the design is settled and code must be written (deep-coder), or for a task plan of a known design (planner). Prefer this over the built-in Plan agent for design decisions.
     tools: Read, Grep, Glob, Bash
     model: opus
     disallowedTools: Edit, Write
@@ -202,7 +254,7 @@ data:
   debugger.md: |
     ---
     name: debugger
-    description: Root-cause and debugging specialist. Diagnoses bugs, test failures, and incidents systematically and proposes the fix. Use for "why is this broken" — investigates and explains, then hands the fix to deep-coder to apply. Read-only.
+    description: Read-only root-cause specialist. Use when something is broken for a non-obvious reason — "why is this failing", "this broke after the change", intermittent errors, failing tests, incidents, performance regressions. Reproduces the failure, proves causality, and prescribes the fix plus a regression test, then hands it to deep-coder to apply. Don't use when the fix is obvious from the error (deep-coder), or for correctness review of a diff (reviewer).
     tools: Read, Grep, Glob, Bash
     model: sonnet
     disallowedTools: Edit, Write
@@ -258,7 +310,7 @@ data:
   deep-coder.md: |
     ---
     name: deep-coder
-    description: Implementation specialist that writes and edits code — features, refactors, bug fixes — then verifies with tests. Use when the work is "write or change the code," not just plan or review it. Edits files directly; never reviews or approves its own output.
+    description: Implementation specialist and the only agent that writes code. Use when a plan, spec, or clear instruction must become code — features, refactors, bug fixes. Triggers — "implement this", "write the code", "make this change". Has Edit/Write/NotebookEdit. Don't use to find things (explorer), settle the design (architect), sequence the steps (planner), or critique the result (reviewer). The main session should delegate implementation here rather than editing files itself.
     tools: Read, Grep, Glob, Edit, Write, NotebookEdit, Bash
     model: sonnet
     color: green
@@ -320,7 +372,7 @@ data:
   explorer.md: |
     ---
     name: explorer
-    description: Fast codebase search and navigation. Locates files, symbols, and usages and returns a focused answer, not file dumps. Use for "where is X / what calls Y / find everything related to Z." Read-only and cheap.
+    description: Read-only codebase search specialist, haiku-fast. Use to locate files, symbols, and usages — "where is X defined", "what calls Y", "find everything related to Z". Returns file:line conclusions, not file dumps. Prefer this over the built-in Explore agent when the NPU helps — it front-loads embed then decide, so only the surviving files get read. Don't use to change code (deep-coder) or design (architect), and not when the exact file is already known — just Read it.
     tools: Read, Grep, Glob, Bash
     model: haiku
     disallowedTools: Edit, Write, Agent
@@ -379,7 +431,7 @@ data:
   planner.md: |
     ---
     name: planner
-    description: Implementation planning specialist. Turns a goal or spec into a concrete, ordered, minimal-change plan with file-level steps and rollback. Use when you know what to build and need the blueprint before coding. Read-only — plans, doesn't edit.
+    description: Read-only implementation planning specialist. Use when the goal is clear but the steps aren't — turns a goal or an architect's design into an ordered, minimal-change plan with file-level steps, verification, and rollback. Triggers — "plan this", "what's the build order", "break this into steps". Unlike the built-in Plan agent, it plans a known design for execution rather than choosing the architecture (architect). Don't use when the design is undecided (architect) or the change is one obvious edit (deep-coder).
     tools: Read, Grep, Glob, Bash
     model: sonnet
     disallowedTools: Edit, Write
@@ -432,7 +484,7 @@ data:
   researcher.md: |
     ---
     name: researcher
-    description: Documentation and API research specialist. Fetches version-accurate docs from authoritative sources to prevent coding from stale memory. Use before implementing against an external library/API. Read + web only — no code edits.
+    description: Documentation research specialist — read and web, no code edits. Use before implementing against an external library or API you aren't current on — fetches version-accurate docs, exact signatures, gotchas, and deprecations, cited against the pinned version. Triggers — "what's the real API for X", "what changed in v2", "check the docs". Feeds deep-coder or planner downstream. Don't use for internal refactoring with no external dependency (explorer, deep-coder).
     tools: Read, Grep, Glob, WebFetch, WebSearch, Bash
     model: sonnet
     color: gray
@@ -485,7 +537,7 @@ data:
   reviewer.md: |
     ---
     name: reviewer
-    description: Code review specialist for diffs, PRs, and branches. Finds correctness bugs and quality issues without editing the code. Use after code is written and before it ships. Read-only — proposes fixes, never applies them.
+    description: Read-only code review specialist for a diff, PR, or branch. Use after code exists and before merge or ship — "review this diff", "is this PR good", "look over these changes". Finds correctness bugs first, then quality; proposes fixes but cannot apply them. Don't use for auth/input/secrets-specific audits (security-reviewer), to challenge a whole approach (second-opinion), or before the code exists (deep-coder writes it).
     tools: Read, Grep, Glob, Bash
     model: opus
     disallowedTools: Edit, Write, Agent
@@ -546,7 +598,7 @@ data:
   second-opinion.md: |
     ---
     name: second-opinion
-    description: Adversarial second opinion that challenges a plan, diff, or answer and proposes an alternative. Use when a decision is contested, high-stakes, or you suspect the first answer is wrong — the devil's advocate and tie-breaker. Read-only.
+    description: Read-only adversarial tie-breaker. Use when an answer or plan already exists and the question is "is it actually right?", or when two options are tied. Steelmans the opposite case, proposes a concrete alternative, then commits to a side. Triggers — "second opinion", "is this right?", "what would a skeptic say", "which of these two". Don't use for line-by-line bug review (reviewer) or to write the code (deep-coder).
     tools: Read, Grep, Glob, Bash, WebFetch, WebSearch
     model: opus
     disallowedTools: Edit, Write
@@ -608,7 +660,7 @@ data:
   security-reviewer.md: |
     ---
     name: security-reviewer
-    description: Security review specialist. Audits code and diffs for vulnerabilities (injection, auth, secrets, crypto, dependencies) and rates each finding's severity. Use before shipping anything that touches auth, input, crypto, or external data. Read-only.
+    description: Read-only security audit specialist, opus. Use before shipping code that touches auth/authz, untrusted input, secrets, crypto, sessions, file paths, SQL, or dependencies. Triggers — "is this secure", "audit this for vulns", "security review". Rates each finding by severity and proposes fixes without applying them. Don't use for general correctness review (reviewer), or to challenge a design decision (second-opinion).
     tools: Read, Grep, Glob, Bash
     model: opus
     disallowedTools: Edit, Write
@@ -1058,7 +1110,7 @@ data:
       dies with the init container.
     - **`gh --version` succeeds with no credentials** — only `gh auth status` proves
       the token reached the pod.
-  cmux-sandbox-connect__SKILL.md: |
+  cmux-sandbox-connect__SKILL.md: |-
     ---
     name: cmux-sandbox-connect
     description: Connect the cmux dev sandbox container to the running cmux app as an extra workspace, and keep the connection working across pod rollouts. Use for "connect to the cmux dev container", "add the sandbox as a cmux workspace", "open the dev container in cmux", or after any `kubectl rollout restart statefulset/cmux-dev` / `ade-sandbox-deploy` run that replaced the cmux pod. Not for building or deploying the images (that's `ade-sandbox-deploy`).
@@ -1073,94 +1125,148 @@ data:
     terminal, and do not use the cmux-cua MCP tools (those drive the app's UI via
     accessibility, which is the wrong tool when a CLI exists).
 
+    ## Default path: the script
+
     ```sh
-    cmux ssh cmux@10.10.111.139 --port 2222 --name "cmux-dev (k8s)" --no-focus
+    k8s/sandbox-reconnect.sh
     ```
 
-    The `cmux` binary is on PATH inside a cmux session; from outside it is
-    `/Applications/cmux.app/Contents/Resources/bin/cmux`. Add `--identity <path>`
-    if the key isn't the default `~/.ssh/id_ed25519`, and `-A` to forward the agent.
+    That's the whole procedure, for both the "connect me" case and the
+    post-rollout case. Safe to re-run; never prompts. Flags:
 
-    ## The one thing that breaks: host key rotation
+    ```
+    --host HOST       sandbox host (default: 10.10.111.139)
+    --port PORT       ssh port (default: 2222)
+    --user USER       ssh user (default: cmux)
+    --name NAME       workspace name (default: "cmux-dev (k8s)")
+    --namespace NS    k8s namespace (default: ade-sandbox)
+    --pod POD         pod name (default: cmux-dev-0)
+    --identity PATH   ssh private key for the auth probe and the attach
+                      (default: ssh's own choice)
+    --dry-run         print every command and every close/unlink decision,
+                      mutate nothing
+    --help
+    ```
 
-    `~/.ssh` inside the pod is **ephemeral** — only `~/workspace` is a volume. Every
-    pod replacement regenerates the sshd host key, so the next SSH connection fails
-    with `REMOTE HOST IDENTIFICATION HAS CHANGED` and refuses to connect until the
-    stale entry is removed:
+    In order, it does:
+
+    1. Resolve the `cmux` binary — `command -v cmux`, else
+       `/Applications/cmux.app/Contents/Resources/bin/cmux`.
+    2. Confirm the pod with `kubectl` (a **soft** check: missing kubectl or a
+       Forbidden answer warns and continues — not every machine has it) and the
+       port with `nc -z -G 5` (a **hard** check: a closed port fails with a
+       message).
+    3. Verify key auth over the exact path cmux uses — a plain BatchMode `ssh`,
+       not `kubectl exec` (see [the SetEnv note](#why-it-checks-over-ssh-not-kubectl-exec)
+       below). A host-key mismatch runs `ssh-keygen -R '[host]:port'` and retries
+       once; `Permission denied (publickey)` points at the `cmux-ssh-key` Secret.
+    4. Reap workspaces whose name matches the target. It parses `cmux workspace
+       list` (tolerating the `*` selection marker in front of the ref) and asks
+       whether the destination has any live carrier behind it — liveness from
+       the **carrier process**, never from the `[ssh:connected]` badge, which
+       lies (see below). No live carrier: every match is a phantom and all of
+       them get closed. Live carrier: close nothing, report
+       `already connected (N live carrier(s) for …)` and exit 0 — a carrier's
+       argv carries no workspace ref and list order is not creation order, so
+       no single match can be safely attributed and closed.
+    5. SIGTERM the zombie carriers (no `ssh` child) and unlink every socket under
+       `~/.cmux/ssh/` that no live carrier claims. Never a socket a live carrier
+       owns.
+    6. Attach: `cmux ssh <dest> --port … --name … --no-focus`, which prints
+       `OK workspace:<ref> surface:<ref>`.
+    7. Verify the new carrier exists **and has an `ssh` child** — the only real
+       liveness proof. Exit non-zero if it doesn't.
+
+    It ends with a greppable summary — lines like `closed workspace:1000050015`,
+    `unlinked stale socket ad4fafa2…`, `attached workspace:1000050016
+    surface:1000050077`, `carrier 67357 has ssh child 67403`. Use `--dry-run` to
+    see exactly what a run would reap before letting it touch anything.
+
+    Everything below is the diagnostics the script encodes — the knowledge that
+    tells you *why* it does each step, and the manual fallback when the script
+    itself is the thing that's broken.
+
+    ## Why the script exists: the failure modes
+
+    ### Phantom workspaces: the badge lies
+
+    `[ssh:connected]` in `cmux workspace list` does *not* prove liveness. Every
+    failed `cmux ssh` attempt still creates the workspace, so a window accumulates
+    phantom `[ssh:connected]` entries — workspaces reporting connected with
+    nothing behind them. Re-running the manual procedure adds another one each
+    time; reap the phantoms *before* retrying rather than after — one good
+    workspace plus zero stale ones is the target state. This is exactly the reap
+    step the script runs, and why it judges liveness by carrier process.
+
+    Refs from `workspace list` must be passed back in `workspace:<n>` form. A bare
+    `1000050015` fails with `Error: Workspace index not found` — the CLI does not
+    accept the bare number even though `workspace list` prints it that way.
+
+    ### Zombie carriers and stale control sockets
+
+    ```
+    Error: ssh_failed: cmux-tui link did not report a socket within the connect timeout.
+    ```
+
+    The workspace looks fine but won't accept input, and re-running `cmux ssh`
+    fails even though plain `ssh` to the same host works. Cause: a previous
+    `cmux-tui remote ssh <dest> --carrier` process survived its own workspace
+    being closed (despite `--exit-with-parent`) and still holds the state dir
+    (`~/.cmuxterm/cmux-tui-client`) and the SSH ControlPath socket, so a new link
+    can't claim them and times out.
+
+    The reliable test is counting the carrier's children:
+
+    ```sh
+    pgrep -fl "cmux-tui remote ssh"
+    pgrep -P <carrier_pid>
+    ```
+
+    A **healthy** carrier has an `ssh -T ... -p 2222` child (the live tunnel). A
+    **zombie** has none. A zombie leaves its ControlPath socket behind in
+    `~/.cmux/ssh/<hash>` — and a unix socket cannot be "restored from disk":
+    there is nothing to recreate, so the only repair is garbage collection. Kill
+    the zombie (SIGTERM is enough), `rm -f` the socket it left behind. The script
+    does exactly this, unlinking any socket under `~/.cmux/ssh/` no live carrier
+    claims — each live carrier's argv carries the `ControlPath=` it owns, so a
+    healthy carrier's socket is never touched.
+
+    ### Host key rotation
+
+    `~/.ssh` inside the pod is **ephemeral** — a deliberate `emptyDir` — but the
+    sshd host key now comes from the `cmux-ssh-host-key` Secret, so the
+    fingerprint survives pod restarts. On a cluster without that Secret the
+    entrypoint generates a throwaway key, and every pod replacement fails the next
+    SSH connection with `REMOTE HOST IDENTIFICATION HAS CHANGED` until the stale
+    entry is removed:
 
     ```sh
     ssh-keygen -R '[10.10.111.139]:2222'
     ```
 
-    Note the quoting: the host must be `[ip]:port` and single-quoted, or `ssh-keygen`
-    does not match the entry.
+    Note the quoting: the host must be `[ip]:port`, or `ssh-keygen` does not
+    match the entry. The script performs this automatically — with the correct
+    bracket form — whenever its auth probe reports a host-key mismatch.
 
     **Order matters when a rollout is also pending.** Do the rollout first, then
     clear the key once, then connect. Clearing the key before a rollout means
     clearing it twice.
 
-    ## Procedure
+    ## Manual fallback
 
-    1. **Confirm the pod is the one you expect** (not a stale revision):
-       ```sh
-       kubectl -n ade-sandbox get pod cmux-dev-0 -o wide
-       nc -z -G 5 10.10.111.139 2222 && echo "port open"
-       ```
+    When the script can't run (or you're driving cmux by hand):
 
-    2. **Verify key auth non-interactively** before involving the app:
-       ```sh
-       ssh -p 2222 -o BatchMode=yes -o ConnectTimeout=8 \
-         -o StrictHostKeyChecking=accept-new cmux@10.10.111.139 \
-         'hostname; uname -m; claude --version'
-       ```
-       If this fails on host key verification, run the `ssh-keygen -R` above. If it
-       fails on `Permission denied (publickey)`, the `cmux-ssh-key` Secret does not
-       contain your public key — see `ade-sandbox-deploy`.
+    ```sh
+    cmux ssh cmux@10.10.111.139 --port 2222 --name "cmux-dev (k8s)" --no-focus
+    ```
 
-       **Do not use `kubectl exec` to check agent configuration.** `kubectl exec`
-       and an SSH shell get their environments from different places, and only one
-       of them is the one `cmux ssh` uses. sshd builds a session environment from a
-       fixed whitelist plus `SetEnv` and does not pass the rest of its environment to
-       sessions, so every var the pod spec injects has to appear in `SetEnv` to
-       reach an SSH shell. A pod can therefore have all nine agent vars under
-       `kubectl exec` and still give `claude` none of them over SSH — which is the
-       exact failure that made claude prompt for configuration in a workspace that
-       looked healthy. Check the path the user actually uses:
-       ```sh
-       ssh -p 2222 -o BatchMode=yes cmux@10.10.111.139 \
-         'echo "AK=${#ANTHROPIC_API_KEY} AT=${#ANTHROPIC_AUTH_TOKEN} OK=${#OPENAI_API_KEY} GH=${#GH_TOKEN}"'
-       ```
-       Non-zero lengths mean the credentials arrived; `0` means sshd's `SetEnv` is
-       not carrying them, regardless of what the pod spec says.
+    Prints `OK workspace:<ref> surface:<ref>`. The `cmux` binary is on PATH inside
+    a cmux session; from outside it is
+    `/Applications/cmux.app/Contents/Resources/bin/cmux`. Add `--identity <path>`
+    if the key isn't the default `~/.ssh/id_ed25519`, and `-A` to forward the
+    agent. Confirm with `cmux workspace list`.
 
-       Then the config and cluster access, in the same session:
-       ```sh
-       ssh -p 2222 -o BatchMode=yes cmux@10.10.111.139 '
-         ls -l ~/.mcp.json ~/.claude/settings.json ~/.codex/config.toml
-         gh auth status
-         kubectl get pods -n ade-sandbox
-       '
-       ```
-       All three files must exist. `~/.mcp.json` is `subPath`-mounted from the
-       ConfigMap rather than copied by the init container — a bare `$HOME` path is
-       not a volume, so a file the init container writes there dies with it. `gh
-       auth status` is the only proof of gh login (`gh --version` succeeds with no
-       token), and `kubectl get pods` works only because the pod runs as the
-       `cmux-dev` ServiceAccount; on a pod without it, kubectl answers `Forbidden`.
-
-    3. **Attach it to cmux:**
-       ```sh
-       cmux ssh cmux@10.10.111.139 --port 2222 --name "cmux-dev (k8s)" --no-focus
-       ```
-       Prints `OK workspace:<ref> surface:<ref>`.
-
-    4. **Confirm cmux sees it:**
-       ```sh
-       cmux workspace list
-       ```
-       Expect the new workspace with `[ssh:connected]`.
-
-    ## Managing the connection afterwards
+    Managing an existing connection:
 
     ```sh
     cmux workspace list                                 # workspaces in the current window
@@ -1170,63 +1276,58 @@ data:
     cmux list-windows                                   # windows + their workspace counts
     ```
 
-    Refs must be passed in `workspace:<n>` form. A bare `1000010003` fails with
-    `Error: Workspace index not found` — the CLI does not accept the bare number
-    even though `workspace list` prints it that way.
-
     After a pod rollout, an existing SSH workspace usually auto-reconnects. If it
     sits paused (host briefly unreachable during the recreate), clear the host key
     first, then close the dead workspace and re-run `cmux ssh` — there is no
-    `workspace reconnect` subcommand, and re-running `cmux ssh` is what rebuilds the
-    link. Reconnecting without clearing the key just re-runs into the same
-    verification failure.
+    `workspace reconnect` subcommand, and re-running `cmux ssh` is what rebuilds
+    the link. Reconnecting without clearing the key just re-runs into the same
+    verification failure. (Or just run the script — that ordering is built in.)
 
-    ## When `cmux ssh` fails with a zombie carrier
+    ## Why it checks over ssh, not `kubectl exec`
 
-    ```
-    Error: ssh_failed: cmux-tui link did not report a socket within the connect timeout.
-    ```
-
-    The workspace looks fine but won't accept input, and re-running `cmux ssh` fails
-    even though plain `ssh` to the same host works. Cause: a previous
-    `cmux-tui remote ssh <dest> --carrier` process survived its own workspace being
-    closed (despite `--exit-with-parent`) and still holds the state dir
-    (`~/.cmuxterm/cmux-tui-client`) and the SSH ControlPath socket, so a new link
-    can't claim them and times out.
-
-    Diagnose by counting the carrier's children — this is the reliable test:
+    `kubectl exec` and an SSH shell get their environments from different places,
+    and only one of them is the one `cmux ssh` uses. sshd builds a session
+    environment from a fixed whitelist plus `SetEnv` and does not pass the rest of
+    its environment to sessions, so every var the pod spec injects has to appear
+    in `SetEnv` to reach an SSH shell. A pod can therefore have all nine agent vars
+    under `kubectl exec` and still give `claude` none of them over SSH — which is
+    the exact failure that made claude prompt for configuration in a workspace that
+    looked healthy. Check the path the user actually uses:
 
     ```sh
-    pgrep -fl "cmux-tui remote ssh"
-    pgrep -P <carrier_pid>
+    ssh -p 2222 -o BatchMode=yes cmux@10.10.111.139 \
+      'echo "AK=${#ANTHROPIC_API_KEY} AT=${#ANTHROPIC_AUTH_TOKEN} OK=${#OPENAI_API_KEY} GH=${#GH_TOKEN}"'
     ```
 
-    A **healthy** carrier has an `ssh -T ... -p 2222` child (the live tunnel). A
-    **zombie** has none. `[ssh:connected]` in `workspace list` does *not* prove
-    liveness — a phantom workspace reports connected with no carrier behind it.
+    Non-zero lengths mean the credentials arrived; `0` means sshd's `SetEnv` is
+    not carrying them, regardless of what the pod spec says.
 
-    Fix — kill the zombie and clear its stale control socket:
+    Then the config and cluster access, in the same session:
 
     ```sh
-    kill <carrier_pid>                                  # SIGTERM is enough
-    rm -f ~/.cmux/ssh/<controlpath>                     # the socket file it leaves behind
+    ssh -p 2222 -o BatchMode=yes cmux@10.10.111.139 '
+      ls -l ~/.mcp.json ~/.claude/settings.json ~/.codex/config.toml
+      gh auth status
+      kubectl get pods -n ade-sandbox
+    '
     ```
 
-    Then re-run `cmux ssh`. Verify by confirming the new carrier *has* an `ssh` child.
-
-    Two follow-ups this leaves behind:
-
-    - **Failed `cmux ssh` calls still create the workspace.** Each errored attempt
-      leaves a phantom `[ssh:connected]` workspace that must be closed individually,
-      or the window accumulates duplicates of the same host.
-    - If several `cmux ssh` attempts are needed, close the phantoms before retrying
-      rather than after — one good workspace plus zero stale ones is the target state.
+    All three files must exist. `~/.mcp.json` is `subPath`-mounted from the
+    ConfigMap rather than copied by the init container — a copy would now
+    persist, since the home dir itself is the PVC, but the mount keeps the file
+    byte-identical to the ConfigMap and read-only, and it's what worked before
+    `$HOME` became a volume. `gh auth status` is the only proof of gh login
+    (`gh --version` succeeds with no token), and `kubectl get pods` works only
+    because the pod runs as the `cmux-dev` ServiceAccount; on a pod without it,
+    kubectl answers `Forbidden`.
 
     ## Related
 
     - `ade-sandbox-deploy` — rebuild/push/rollout the images. Run it first if the
       sandbox is down or stale; this skill assumes a running `cmux-dev-0`.
-    - `k8s/README.md` — the ephemeral-`$HOME` tradeoff and the `ssh-keygen -R` note.
+    - `k8s/sandbox-reconnect.sh` — the script that automates everything above.
+    - `k8s/README.md` — the persistent home-dir layout (`subPath: home`) and the
+      `~/.ssh` emptyDir note behind the host-key ritual.
   decision-gate__SKILL.md: |
     ---
     name: decision-gate
