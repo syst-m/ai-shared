@@ -253,12 +253,15 @@ but each pod mounts it twice:
 | `~/workspace` | the PVC, bare |
 | `~` (the whole home dir) | the same PVC, `subPath: home` |
 
-Nothing else is mounted. `~/.claude`, `~/.codex`, `~/.config`, `~/.npm` and
-`~/.ssh` all live inside `$HOME` and so ride on the PVC; the only things layered on
-top of those two mounts are single-file and directory ConfigMap mounts
-(`~/.mcp.json`, `~/.claude/CLAUDE.md`, `~/.claude/rules.md`, `~/.claude/agents`,
-`~/.claude/skills`) and `/opt/sandbox/sessionctl.sh`. There is not one `emptyDir`
-left in either StatefulSet.
+Nothing else is mounted. `~/.claude`, `~/.codex`, `~/.config` and `~/.npm` all live
+inside `$HOME` and so ride on the PVC; the only things layered on top of those two
+mounts are single-file and directory ConfigMap mounts (`~/.mcp.json`,
+`~/.claude/CLAUDE.md`, `~/.claude/rules.md`, `~/.claude/agents`, `~/.claude/skills`)
+and `/opt/sandbox/sessionctl.sh`. There is not one `emptyDir` left in either
+StatefulSet. sshd's files are the deliberate exception: they live in
+`/var/lib/cmux-ssh`, on the image's own filesystem rather than under `$HOME`, so no
+volume's ownership reconciliation can loosen their modes (see the `emptyDir` note
+below).
 
 Worth knowing:
 
@@ -304,10 +307,14 @@ Worth knowing:
   `CrashLoopBackOff` on precisely that line. A `|| true` in the entrypoint would
   have stopped the crash but left the directory `2777`, which sshd's StrictModes
   then rejects, so the fix belongs in the spec: the mount is gone and `~/.ssh` is
-  PVC-backed like the rest of `$HOME`. The known cost is that the entrypoint's
-  unguarded `>>` now appends the public key once per boot to a persistent
-  `authorized_keys`; sshd authenticates on the first matching line, so the
-  duplicates are inert and `sort -u ~/.ssh/authorized_keys` tidies them. In
+  PVC-backed like the rest of `$HOME`. That stopped the crash and not the mode
+  problem — `fsGroup` leaves the volume group-writable, and a `0660` host key in
+  `~/.ssh` is precisely what StrictModes rejects, one step later. sshd's files
+  therefore left `$HOME` for `/var/lib/cmux-ssh` in the image layer, which nothing
+  reconciles. (An earlier version of this note carried the duplicate-append as a
+  live cost: the entrypoint's unguarded `>>` appends the public key once per boot,
+  inert but accumulating. Moot now — each pod starts from a fresh image layer
+  rather than an `authorized_keys` that outlived the last one.) In
   particular:
   - Orca's profile and paired-device state used to reset on every rollout —
     re-pair was the ritual. They live under `$HOME`, so they now survive it;
@@ -479,8 +486,11 @@ vars to a real session, so `exec` and `ssh` can disagree (see the sshd note abov
 ```sh
 ssh -p 2222 cmux@10.10.111.139 '
   ls -l ~/.mcp.json ~/.claude/settings.json ~/.codex/config.toml
-  ls -ld ~/.ssh                        # drwx------ uid 1000 — not the root-owned
-                                       # 2777 emptyDir it used to be
+  ls -ld /var/lib/cmux-ssh             # drwx------ uid 1000 — sshd's key material,
+                                       # on the image layer so fsGroup cannot
+                                       # loosen it (StrictModes rejects a
+                                       # group-readable host key). ~/.ssh under
+                                       # $HOME is not what sshd reads any more
   ls -l ~/workspace/.cmux-sandbox/manifest.json # the preStop snapshot; absent
                                        # until the pod has been terminated once
   gh auth status                       # "Logged in ... (GH_TOKEN)"
