@@ -93,6 +93,14 @@ docker buildx build --platform linux/amd64,linux/arm64 \
   --push -f Dockerfile.orca .
 ```
 
+**Never read `$?` off a pipeline.** `docker buildx build ... | tee log` or
+`... | tail -5` makes `$?` the status of `tee`/`tail`, not of docker, so a failed build
+reports success. It bit twice on this branch: a cmux build whose notification claimed
+exit 0 while the log held `ERROR: failed to build` (the `0` belonged to a trailing
+`tail`), and `sshd -t 2>&1 | head -3; echo $?` printing `no hostkeys available` while
+reporting `rc=0`. Capture it directly — `out=$(cmd 2>&1); rc=$?` — or append
+`; echo "EXIT=$?" >> "$LOG"` to the command itself, nothing after it in the chain.
+
 Every publish tags **three** ways, for three different jobs:
 
 - **`:latest`** — the rolling convenience pointer. Cheap to type, never to trust:
