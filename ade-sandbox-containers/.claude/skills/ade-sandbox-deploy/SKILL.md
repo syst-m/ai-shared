@@ -48,9 +48,25 @@ docker buildx create --name multi-arch --driver docker-container --bootstrap
 
 ## Step 1 — Rebuild + push (multi-arch)
 
-Run from the repo root (`ade-sandbox-containers/`). Both builds are independent —
-run them in parallel (two background shells) to save wall-clock time; they share
-the buildx cache safely.
+Run from the repo root (`ade-sandbox-containers/`). Both builds are independent, so
+running them in parallel is allowed — but the constraint is disk, not CPU, and on
+macOS the host volume lies: Docker Desktop's disk is a sparse file
+(`~/Library/Containers/com.docker.docker/Data/vms/0/data/Docker.raw`), so `df` on
+the host can report 161Gi free while the VM underneath is nearly full. Ask the VM:
+
+```sh
+docker run --rm -v /var/lib/docker:/host alpine df -h /host
+```
+
+Run the two builds **sequentially** unless that free figure comfortably exceeds
+their combined working set. Concurrent multi-arch builds on one `multi-arch`
+builder race for the same storage pool, and when it fills, one dies with
+`failed to copy files: copy file range failed: no space left on device` /
+`ResourceExhausted`. The usual hog is orphaned builder state
+(`buildx_buildkit_*_state` volumes, which `docker system df` counts under
+**Local Volumes** — so its "Build Cache 0B" line means nothing). Clear the dead
+builders with `docker buildx rm <name>`, not `docker volume rm`, and check their
+links first so you don't drop a live builder's cache.
 
 **The version comes out of the Dockerfile, not out of your head.** Each image
 declares its own published version in `ARG IMAGE_VERSION` in the runtime stage.
