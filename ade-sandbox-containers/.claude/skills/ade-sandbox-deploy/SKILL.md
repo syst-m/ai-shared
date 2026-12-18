@@ -52,13 +52,46 @@ Run from the repo root (`ade-sandbox-containers/`). Both builds are independent 
 run them in parallel (two background shells) to save wall-clock time; they share
 the buildx cache safely.
 
+**The version comes out of the Dockerfile, not out of your head.** Each image
+declares its own published version in `ARG IMAGE_VERSION` in the runtime stage.
+Read it back rather than hardcoding it, so the tag, the
+`org.opencontainers.image.version` label, and the manifest can't disagree:
+
 ```sh
+V=$(grep -m1 '^ARG IMAGE_VERSION=' Dockerfile.cmux | cut -d= -f2)
+V_ORCA=$(grep -m1 '^ARG IMAGE_VERSION=' Dockerfile.orca | cut -d= -f2)
+REV=$(git rev-parse --short HEAD)
+
 docker buildx use multi-arch
 docker buildx build --platform linux/amd64,linux/arm64 \
-  -t 10.10.111.134:5000/ade-sandbox/orca:latest --push -f Dockerfile.orca .
+  --build-arg IMAGE_VERSION="$V" --build-arg IMAGE_REVISION="$REV" \
+  -t 10.10.111.134:5000/ade-sandbox/cmux:latest \
+  -t 10.10.111.134:5000/ade-sandbox/cmux:"$V" \
+  -t 10.10.111.134:5000/ade-sandbox/cmux:"$REV" \
+  --push -f Dockerfile.cmux .
 docker buildx build --platform linux/amd64,linux/arm64 \
-  -t 10.10.111.134:5000/ade-sandbox/cmux:latest --push -f Dockerfile.cmux .
+  --build-arg IMAGE_VERSION="$V_ORCA" --build-arg IMAGE_REVISION="$REV" \
+  -t 10.10.111.134:5000/ade-sandbox/orca:latest \
+  -t 10.10.111.134:5000/ade-sandbox/orca:"$V_ORCA" \
+  -t 10.10.111.134:5000/ade-sandbox/orca:"$REV" \
+  --push -f Dockerfile.orca .
 ```
+
+Every publish tags **three** ways, for three different jobs:
+
+- **`:latest`** — the rolling convenience pointer. Cheap to type, never to trust:
+  by itself it answers nothing about which source produced the image.
+- **`:vX.Y.Z`** — the named rollback target. This is the tag the StatefulSets
+  actually reference.
+- **`:$(git rev-parse --short HEAD)`** — exact source provenance for the SHA
+  tag. Only meaningful from a **clean** tree: a dirty build tagged with a SHA
+  would claim source it doesn't match. Check `git status` first; if the tree is
+  dirty, commit first or drop the SHA tag (and leave `IMAGE_REVISION` empty,
+  which the label will then report as such).
+
+The two `--build-arg`s are what populate the OCI labels; the versions in the
+tags are not derived from them at runtime — both come from the same `$V`, so
+they can't drift apart.
 
 Unchanged Dockerfiles will hit the buildx cache and finish in seconds — that's
 expected and fine, it still re-pushes the manifest.
@@ -78,7 +111,9 @@ for img in orca cmux; do
 done
 ```
 
-Expect exactly two rows per image: `amd64` and `arm64`. If a digest looks
+Expect exactly two rows per image: `amd64` and `arm64`. `latest` still resolves
+here because it's pushed alongside the versioned tags — but the versioned tag is
+the one that names what you just built. If a digest looks
 unchanged from a previous run when you expected new content, or a platform is
 missing, that's the stale-cache symptom — restart the registry pod and re-push:
 
@@ -115,8 +150,14 @@ kubectl -n ade-sandbox rollout status statefulset/cmux-dev --timeout=120s
 kubectl -n ade-sandbox rollout status statefulset/orca-dev --timeout=180s   # Orca takes 60-90s to bind
 ```
 
-`imagePullPolicy: Always` on both StatefulSets means a restart is all that's
-needed to pick up a new `:latest` — no manifest edit required.
+The StatefulSets pin `image: …cmux:v1.0.0` / `…orca:v1.0.0` with
+`imagePullPolicy: IfNotPresent`, not `:latest` + `Always`. **A rollout now
+requires a manifest edit**: bump `ARG IMAGE_VERSION` in the Dockerfile, then
+edit the `image:` line in each StatefulSet to match. That's the tradeoff being
+accepted — the pod names a version you can point back at, instead of silently
+following `:latest` on the next restart. (Both image references in each file
+must move together — the `seed-agent-config` init container and the main
+container — or the pod runs a mixed pair.)
 
 If the LB services were ever deleted/recreated and got new IPs, update
 `ORCA_PAIRING_ADDRESS` in `k8s/orca-statefulset.yaml` to match before the next
@@ -181,8 +222,26 @@ kubectl -n ade-sandbox delete -f k8s/services.yaml -f k8s/namespace.yaml
 
 ## Version bumps
 
-Edit the `ARG *_VERSION` + `*_SHA*` pairs at the top of each Dockerfile — never
-edit a running image. Checksum sources: go.dev/dl JSON, Adoptium API,
-`dl.k8s.io/release/<ver>/bin/linux/<arch>/kubectl.sha256`, Orca's
+Two independent bumps, and they're easy to conflate:
+
+**Toolchain pins** — edit the `ARG *_VERSION` + `*_SHA*` pairs at the top of each
+Dockerfile. Never edit a running image. Checksum sources: go.dev/dl JSON,
+Adoptium API, `dl.k8s.io/release/<ver>/bin/linux/<arch>/kubectl.sha256`, Orca's
 `latest-linux*.yml` release manifests, cmux's `cmuxd-remote-checksums.txt`.
-Then re-run Steps 1–4.
+
+**`ARG IMAGE_VERSION`** — the published artifact's own version, in the runtime
+stage of each Dockerfile. Bump it per release:
+
+- **patch** (`v1.0.x`) — a rebuild with no toolchain change: a Dockerfile
+  fix, a comment, a layer-order change.
+- **minor** (`v1.x.0`) — a toolchain pin changed, or a behavioral fix that makes
+  the image different enough to want its own name.
+- **major** (`vx.0.0`) — a breaking layout change (user, paths, entrypoint
+  contract).
+
+**`v1.0.0` is the current version of both images**: the baseline release these
+two Dockerfiles and the `k8s/` manifests were published from.
+
+After any bump: re-run Steps 1–4, and update the `image:` lines in both
+StatefulSets if the version changed — `IfNotPresent` won't pick up a retagged
+`:latest`, and shouldn't.

@@ -55,8 +55,13 @@ spec:
       # environment without a manual migration.
       initContainers:
         - name: seed-agent-config
-          image: 10.10.111.134:5000/ade-sandbox/cmux:latest
-          imagePullPolicy: Always
+          # :v1.0.0 names a specific published version rather than a moving
+          # target; IfNotPresent is correct because a versioned tag is immutable.
+          # Dockerfile.cmux's `ARG IMAGE_VERSION` is the source of truth — bump
+          # there, then here, so the init container and the main container never
+          # mix versions.
+          image: 10.10.111.134:5000/ade-sandbox/cmux:v1.0.0
+          imagePullPolicy: IfNotPresent
           command: ["bash", "-c"]
           args:
             - |
@@ -103,8 +108,11 @@ spec:
               subPath: home
       containers:
         - name: cmux
-          image: 10.10.111.134:5000/ade-sandbox/cmux:latest
-          imagePullPolicy: Always
+          # :v1.0.0 names a specific published version rather than a moving
+          # target; IfNotPresent is correct because a versioned tag is immutable.
+          # Dockerfile.cmux's `ARG IMAGE_VERSION` is the source of truth.
+          image: 10.10.111.134:5000/ade-sandbox/cmux:v1.0.0
+          imagePullPolicy: IfNotPresent
           ports:
             - name: ssh
               containerPort: 2222
