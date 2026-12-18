@@ -15,11 +15,22 @@
 #   2. WebSocket PTY mode (cloud-image path): set CMUX_WS_LEASE_FILE to a
 #      backend-written lease file; runs `cmuxd-remote serve --ws` on :7777.
 #
-# Build (multi-arch, push to registry):
+# Build (multi-arch, publish to registry — tags latest + the version + the SHA):
+#   V=$(grep -m1 '^ARG IMAGE_VERSION=' Dockerfile.cmux | cut -d= -f2)
+#   REV=$(git rev-parse --short HEAD)
+#   # IMAGE_REVISION must be the SHA of *committed* source; on a dirty tree leave
+#   # it empty rather than claim a SHA the built sources don't match.
 #   docker buildx build --builder multi-arch --platform linux/amd64,linux/arm64 \
-#     -t 10.10.111.134:5000/ade-sandbox/cmux:latest --push -f Dockerfile.cmux .
+#     --build-arg IMAGE_VERSION="$V" --build-arg IMAGE_REVISION="$REV" \
+#     -t 10.10.111.134:5000/ade-sandbox/cmux:latest \
+#     -t 10.10.111.134:5000/ade-sandbox/cmux:"$V" \
+#     -t 10.10.111.134:5000/ade-sandbox/cmux:"$REV" --push -f Dockerfile.cmux .
 #
 # Base: Ubuntu 24.04 (noble) — ships Python 3.12 in main.
+#
+# Image version: v1.0.0 — declared by `ARG IMAGE_VERSION` in the runtime stage
+# below rather than invented by the build command, and kept in lockstep with
+# Dockerfile.orca.
 
 ARG BASE_IMAGE=ubuntu:24.04
 
@@ -224,12 +235,29 @@ EOF
 # ---------------------------------------------------------------------------
 FROM ${BASE_IMAGE} AS runtime
 
+# Published image version. Both the `:vX.Y.Z` registry tag and the
+# org.opencontainers.image.version label below are derived from it, so a
+# release means editing exactly this line. Deliberately not a per-tool pin like
+# the ARGs below: those version a dependency inside the image, this versions the
+# artifact. Kept in lockstep with Dockerfile.orca's — the two images are one
+# shared, jointly-pinned sandbox pair, so they carry one shared version.
+ARG IMAGE_VERSION=v1.0.0
+# Git SHA of the source tree this image was built from, supplied at build time
+# via --build-arg. Empty when the tree was dirty at build time.
+ARG IMAGE_REVISION=
+
 ARG CMUX_VERSION=0.65.0
 ARG BUN_VERSION=1.4.2
 ARG UV_VERSION=0.12.21
 ARG CLAUDE_CODE_VERSION=2.1.330
 ARG CODEX_VERSION=0.171.0
 ARG OPENCODE_VERSION=1.19.6
+
+LABEL org.opencontainers.image.title="ade-sandbox/cmux" \
+    org.opencontainers.image.description="cmux remote endpoint (cmuxd-remote: unprivileged sshd or WebSocket PTY) on a pinned Go/Rust/JDK/Node toolchain" \
+    org.opencontainers.image.source="https://github.com/syst-m/ai-shared" \
+    org.opencontainers.image.version="${IMAGE_VERSION}" \
+    org.opencontainers.image.revision="${IMAGE_REVISION}"
 
 # No Electron libs / Xvfb needed: cmuxd-remote is a plain Go binary.
 #
