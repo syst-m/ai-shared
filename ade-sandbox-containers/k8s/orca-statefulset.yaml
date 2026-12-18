@@ -38,13 +38,24 @@ spec:
       # land in a *writable* directory — the CLIs write state (sessions, history,
       # ~/.claude.json) alongside them, and the Orca runtime installs its own
       # hooks into ~/.claude/settings.json, so a read-only ConfigMap mount
-      # straight onto ~/.claude breaks them. emptyDir + copy-if-absent keeps
-      # them writable, and "if absent" means a real home-dir volume (later) wins
-      # over the seeded default instead of being clobbered by it.
+      # straight onto ~/.claude breaks them. copy-if-absent keeps them writable,
+      # and "if absent" means a real home-dir volume wins over the seeded default
+      # instead of being clobbered by it — now literally the case for the whole
+      # home dir (workspace PVC, subPath: home), ~/.codex included: codex writes
+      # sessions/ and session_index.jsonl there, so it is history worth
+      # persisting rather than drift worth discarding. The same no-clobber rule
+      # seeds the image's shell dotfiles from /etc/skel into the PVC-backed home,
+      # so a genuinely fresh PVC still comes up with a working shell environment
+      # without a manual migration.
       initContainers:
         - name: seed-agent-config
-          image: 10.10.111.134:5000/ade-sandbox/orca:latest
-          imagePullPolicy: Always
+          # :v1.0.0 names a specific published version rather than a moving
+          # target; IfNotPresent is correct because a versioned tag is immutable.
+          # Dockerfile.orca's `ARG IMAGE_VERSION` is the source of truth — bump
+          # there, then here, so the init container and the main container never
+          # mix versions.
+          image: 10.10.111.134:5000/ade-sandbox/orca:v1.0.0
+          imagePullPolicy: IfNotPresent
           command: ["bash", "-c"]
           args:
             - |
@@ -52,15 +63,22 @@ spec:
               # set for a container whose USER comes from the image config.
               set -eu
               home=/home/orca
+              # Seed the image's shell dotfiles into the PVC-backed home. -n (no-clobber) so an
+              # existing file on the PVC always wins over /etc/skel, matching the copy-if-absent
+              # policy the codex/claude config seeds below already use.
+              cp -an /etc/skel/. "$home"/ 2>/dev/null || true
               mkdir -p "$home/.codex" "$home/.claude"
               [ -f "$home/.codex/config.toml" ]   || cp /opt/agent-config/codex-config.toml "$home/.codex/config.toml"
               [ -f "$home/.claude/settings.json" ] || cp /opt/agent-config/claude-settings.json "$home/.claude/settings.json"
               ls -l "$home/.codex/config.toml" "$home/.claude/settings.json"
-              # Only files destined for a mounted path belong here: anything this
-              # container writes to a bare $HOME path lives on the init
-              # container's own filesystem layer and dies when it exits. That is
-              # why ~/.mcp.json is mounted directly (mcp-config below) instead
-              # of copied.
+              # Only files destined for a mounted path belong here. $HOME is
+              # mounted (the workspace PVC, subPath: home), so the codex/claude
+              # copies below persist. ~/.mcp.json is mounted directly
+              # (mcp-config below) instead of copied: the subPath mount keeps it
+              # byte-identical to the ConfigMap and read-only, unable to drift —
+              # a copy would now persist too, but it could be edited into drift.
+              # (Before $HOME became a volume it could not persist at all: it
+              # would have landed on the init container's own layer and died.)
           # No fsGroup here — it's pod-level only (set above), and kubelet
           # applies it to the emptyDirs so uid/gid 1000 can write them.
           securityContext:
@@ -71,16 +89,25 @@ spec:
             - name: agent-config
               mountPath: /opt/agent-config
               readOnly: true
-            - name: codex-config
-              mountPath: /home/orca/.codex
-            - name: claude-config
-              mountPath: /home/orca/.claude
+            # No codex-config mount here: ~/.codex now lives on the PVC below
+            # (subPath: home), so `mkdir -p` and the copy-if-absent create it in
+            # the persistent home instead of over a throwaway emptyDir that the
+            # orca container would have had to mount again.
+            # The same PVC the orca container mounts as $HOME, so the seed runs
+            # against the real persistent directory and the copy-if-absent write
+            # survives instead of dying with the init container's own layer.
+            - name: workspace
+              mountPath: /home/orca
+              subPath: home
       containers:
         - name: orca
-          image: 10.10.111.134:5000/ade-sandbox/orca:latest
-          # :latest is mutable here; Always so a rebuild+push is picked up on
-          # the next pod start. Switch to a digest for pinning.
-          imagePullPolicy: Always
+          image: 10.10.111.134:5000/ade-sandbox/orca:v1.0.0
+          # :v1.0.0 names a specific published version rather than a moving
+          # target; IfNotPresent is correct because a versioned tag is immutable.
+          # Dockerfile.orca's `ARG IMAGE_VERSION` is the source of truth: bump it
+          # there, then here. (A rebuild that keeps the same version reuses the
+          # same tag, so pin it by digest if you need byte-exact provenance.)
+          imagePullPolicy: IfNotPresent
           ports:
             - name: orca
               containerPort: 6768
@@ -122,20 +149,46 @@ spec:
           envFrom:
             - configMapRef:
                 name: ade-agent-env
-          # Only ~/workspace is persistent (see README: everything under $HOME
-          # outside workspace is ephemeral and resets with the pod). ~/.codex
-          # and ~/.claude are emptyDir-backed and reseeded each pod start.
+          # ~/workspace and $HOME are persistent — one PVC, mounted twice. The
+          # home dir is the workspace PVC at subPath: home, so ~/.claude,
+          # ~/.codex, ~/.config and ~/.ssh all survive a pod replacement.
           volumeMounts:
+            # The PVC root, mounted bare: this is where the git clones live, and
+            # Claude Code keys its transcripts by cwd slug, so this path must not
+            # move.
             - name: workspace
               mountPath: /home/orca/workspace
-            - name: codex-config
-              mountPath: /home/orca/.codex
-            - name: claude-config
-              mountPath: /home/orca/.claude
+            # The same PVC again, one directory in: the home dir itself. Mounting
+            # the PVC at $HOME persists ~/.claude (transcripts, plus the
+            # sessions/ pid->session map and settings the Orca runtime edits),
+            # ~/.codex, ~/.config (Orca's profile and paired-device state),
+            # ~/.npm and shell history in one edit. ~/.claude.json comes along
+            # too: it is a sibling of ~/.claude, written at $HOME on Claude
+            # Code's first run — absent from a home dir that has never run an
+            # agent — and $HOME being the volume is the only reason it survives.
+            # This is the "move the whole home dir to a volume" fix the k8s
+            # README used to reject as too expensive — it's free now, because
+            # volumeMounts[].subPath lets one PVC serve several mount paths and
+            # spec.volumeClaimTemplates (which IS immutable, needing delete
+            # --cascade=orphan to change) stays untouched.
+            - name: workspace
+              mountPath: /home/orca
+              subPath: home
+            # No .ssh mount here: it was an emptyDir kept for parity with the
+            # cmux pod, and that emptyDir is exactly what put cmux-dev-0 into
+            # CrashLoopBackOff — the kubelet creates it root:fsGroup (mode 2777,
+            # owner root), and the cmux entrypoint's `chmod 700 "$HOME/.ssh"`
+            # under `set -eu` fails with EPERM because uid 1000 does not own it.
+            # Nothing in this image chmods or writes ~/.ssh, so orca never
+            # crashed on it — but a root-owned 2777 directory sitting in the home
+            # dir is a trap either way, and ~/.ssh needs no mount of its own:
+            # it lives on the PVC like the rest of $HOME.
             # Claude Code reads ~/.mcp.json as user-scoped MCP config, on top of
             # any .mcp.json in an opened project root. Mounted as a single file
-            # (subPath) rather than seeded by the init container, because a bare
-            # $HOME path is not a volume.
+            # (subPath) rather than seeded by the init container: a copy would
+            # now persist — $HOME is the PVC — but the mount keeps the file
+            # byte-identical to the ConfigMap, read-only, and unable to drift,
+            # and it's what worked before $HOME itself became a volume.
             - name: mcp-config
               mountPath: /home/orca/.mcp.json
               subPath: .mcp.json
@@ -144,10 +197,11 @@ spec:
             # k8s/claude-config.yaml (generated from the laptop's ~/.claude by
             # k8s/sync-claude-config.sh). Same pair the cmux pod mounts.
             #
-            # subPath mounts, like .mcp.json above: ~/.claude is an emptyDir, so
-            # mounting a ConfigMap over the whole directory would hide the seeded
-            # settings.json and the Orca runtime's own hook edits. Both files are
-            # read-only by nature — Claude Code reads them, never writes.
+            # subPath mounts, like .mcp.json above: ~/.claude is a volume (the
+            # workspace PVC), so mounting a ConfigMap over the whole directory
+            # would hide the seeded settings.json, the Orca runtime's own hook
+            # edits, and the persisted transcripts. Both files are read-only by
+            # nature — Claude Code reads them, never writes.
             - name: claude-user-config
               mountPath: /home/orca/.claude/CLAUDE.md
               subPath: CLAUDE.md
@@ -167,6 +221,17 @@ spec:
             # running pod without a restart.
             - name: claude-skills
               mountPath: /home/orca/.claude/skills
+              readOnly: true
+            # The preStop snapshot tool, from ConfigMap sandbox-sessionctl
+            # (k8s/sessionctl.yaml, generated from k8s/sessionctl.sh) — the same
+            # file the cmux pod mounts. A ConfigMap rather than a Dockerfile COPY
+            # so the resume logic can be fixed without rebuilding the image.
+            # defaultMode is set on the volume below, which is where the exec bit
+            # comes from. Mounted read-only over a single file path: it writes
+            # nothing into /opt/sandbox.
+            - name: sandbox-sessionctl
+              mountPath: /opt/sandbox/sessionctl.sh
+              subPath: sessionctl.sh
               readOnly: true
           # Orca boots its own Xvfb and takes ~60-90s to bind the socket.
           startupProbe:
@@ -191,14 +256,36 @@ spec:
             limits:
               cpu: "4"
               memory: 8Gi
+          # Snapshot the agent state onto the PVC before the pod goes away.
+          # preStop runs *before* SIGTERM, so the runtime is still alive when it
+          # enumerates terminals — the only moment the workspace names, cwds and
+          # running agent argv are all readable. The `|| true` keeps a broken
+          # snapshot from blocking termination; sessionctl.sh already exits 0 on a
+          # partial manifest. Orca has no cmux-tui, so the tool falls back to its
+          # proc/agent-store backend here.
+          #
+          # The whole hook must fit inside terminationGracePeriodSeconds (60).
+          lifecycle:
+            preStop:
+              exec:
+                command: ["/bin/sh", "-c", "/opt/sandbox/sessionctl.sh snapshot || true"]
       volumes:
         - name: agent-config
           configMap:
             name: ade-agent-files
-        - name: codex-config
-          emptyDir: {}
-        - name: claude-config
-          emptyDir: {}
+        # The preStop snapshot tool. No codex-config entry: ~/.codex is part of
+        # the workspace PVC above, not an emptyDir of its own (it holds codex
+        # sessions, which is history).
+        - name: sandbox-sessionctl
+          configMap:
+            name: sandbox-sessionctl
+            defaultMode: 0755
+        # There is no claude-config entry: the home dir is the workspace PVC
+        # mounted at subPath: home (see volumeMounts). No separate volume entry
+        # is needed for it: one volume may be mounted at several paths. Nor is
+        # there an ssh emptyDir: ~/.ssh rides on the PVC like everything else
+        # under $HOME. That emptyDir was parity with the cmux pod, and the cmux
+        # pod's copy of it was a crash waiting to happen (see the mounts above).
         # Projects just the one key, renamed: mcp.json -> .mcp.json.
         - name: mcp-config
           configMap:

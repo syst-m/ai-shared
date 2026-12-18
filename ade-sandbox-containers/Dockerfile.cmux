@@ -9,17 +9,28 @@
 #
 #   1. SSH mode (default): sshd on :2222 (run by the unprivileged user).
 #      Drive it from the macOS app with:  cmux ssh -p 2222 cmux@<host>
-#      Requires an authorized key: mount ~/.ssh/authorized_keys or set
-#      CMUX_SSH_PUBLIC_KEY="<your pub key>".
+#      Requires an authorized key: set CMUX_SSH_PUBLIC_KEY="<your pub key>"
+#      (or drop a file at /var/lib/cmux-ssh/authorized_keys before starting).
 #
 #   2. WebSocket PTY mode (cloud-image path): set CMUX_WS_LEASE_FILE to a
 #      backend-written lease file; runs `cmuxd-remote serve --ws` on :7777.
 #
-# Build (multi-arch, push to registry):
+# Build (multi-arch, publish to registry — tags latest + the version + the SHA):
+#   V=$(grep -m1 '^ARG IMAGE_VERSION=' Dockerfile.cmux | cut -d= -f2)
+#   REV=$(git rev-parse --short HEAD)
+#   # IMAGE_REVISION must be the SHA of *committed* source; on a dirty tree leave
+#   # it empty rather than claim a SHA the built sources don't match.
 #   docker buildx build --builder multi-arch --platform linux/amd64,linux/arm64 \
-#     -t 10.10.111.134:5000/ade-sandbox/cmux:latest --push -f Dockerfile.cmux .
+#     --build-arg IMAGE_VERSION="$V" --build-arg IMAGE_REVISION="$REV" \
+#     -t 10.10.111.134:5000/ade-sandbox/cmux:latest \
+#     -t 10.10.111.134:5000/ade-sandbox/cmux:"$V" \
+#     -t 10.10.111.134:5000/ade-sandbox/cmux:"$REV" --push -f Dockerfile.cmux .
 #
 # Base: Ubuntu 24.04 (noble) — ships Python 3.12 in main.
+#
+# Image version: v1.0.0 — declared by `ARG IMAGE_VERSION` in the runtime stage
+# below rather than invented by the build command, and kept in lockstep with
+# Dockerfile.orca.
 
 ARG BASE_IMAGE=ubuntu:24.04
 
@@ -53,10 +64,24 @@ ARG NODE_VERSION=24.21.0
 ARG NODE_SHA256_AMD64=6e1db87ef58b8819e5d5402eff1536491b18edd8eb7bee5ef7897876e88dc5ff
 ARG NODE_SHA256_ARM64=724282c3b43aec998aa9527380465b45d229e021b58035f5f4f63095eabfe5d5
 
+# Helm 3, pinned. 3.19.0 and not 4.x: the golden tests in the repos this sandbox
+# builds were written against helm 3's template output, and helm 4 reformats it —
+# upgrading the image to helm 4 turns those tests red without the chart changing.
+ARG HELM_VERSION=3.19.0
+ARG HELM_SHA256_AMD64=a7f81ce08007091b86d8bd696eb4d86b8d0f2e1b9f6c714be62f82f96a594496
+ARG HELM_SHA256_ARM64=440cf7add0aee27ebc93fada965523c1dc2e0ab340d4348da2215737fc0d76ad
+
+# Rust, pinned to the current stable from channel-rust-stable.toml. The hashes are
+# the manifest's per-target `xz_hash`, i.e. the checksum of the exact .tar.xz
+# downloaded below — not of the .tar.gz an installer would fetch.
+ARG RUST_VERSION=1.100.1
+ARG RUST_SHA256_AMD64=cf0d1dc00dbccc0bc63ec0bdb3da8bafe3e969cb3fbfa36dc5e6205467a50fea
+ARG RUST_SHA256_ARM64=480fe52727ce7372f0b2597c24e462bb3f25d1dc534a05c3e003cf7254e69153
+
 RUN <<'EOF'
 set -eu
 apt-get update
-apt-get install -y --no-install-recommends ca-certificates curl file
+apt-get install -y --no-install-recommends ca-certificates curl file xz-utils
 rm -rf /var/lib/apt/lists/*
 EOF
 
@@ -74,6 +99,32 @@ echo "${GO_SHA}  /tmp/go.tar.gz" | sha256sum -c -
 mkdir -p /opt/go
 tar -xzf /tmp/go.tar.gz -C /opt/go --strip-components=1
 rm /tmp/go.tar.gz
+EOF
+
+# --- Rust (the rust component tarball: rustc + cargo + std) -------------------
+# Pinned by version+checksum instead of going through rustup-init, whose own
+# database would resolve "stable" to whatever is current at build time.
+#
+# The tarball is a rust-installer *bundle* (rustc/, cargo/, rust-std-*/,
+# clippy-preview/, install.sh), not a flat bin/+lib/ tree. `tar --strip-components=1
+# -C /opt/rust` therefore yields /opt/rust/rustc/bin/rustc and never creates
+# /opt/rust/bin: the build exits 0, the checksum passes, the COPY lands, and rustc is
+# still missing from PATH. install.sh is what rustup itself runs, and it lays down the
+# bin/ + lib/ + lib/rustlib/ layout rustc's $ORIGIN/../lib RPATH requires.
+RUN <<'EOF'
+set -eu
+case "${TARGETARCH}" in
+  amd64) RUST_ARCH=x86_64;   RUST_SHA="${RUST_SHA256_AMD64}" ;;
+  arm64) RUST_ARCH=aarch64;  RUST_SHA="${RUST_SHA256_ARM64}" ;;
+  *) echo "unsupported architecture: ${TARGETARCH}" >&2; exit 1 ;;
+esac
+curl -fsSL --retry 3 -o /tmp/rust.tar.xz \
+  "https://static.rust-lang.org/dist/rust-${RUST_VERSION}-${RUST_ARCH}-unknown-linux-gnu.tar.xz"
+echo "${RUST_SHA}  /tmp/rust.tar.xz" | sha256sum -c -
+tar -xJf /tmp/rust.tar.xz -C /tmp
+"/tmp/rust-${RUST_VERSION}-${RUST_ARCH}-unknown-linux-gnu/install.sh" \
+  --prefix=/opt/rust --disable-ldconfig
+rm -rf "/tmp/rust-${RUST_VERSION}-${RUST_ARCH}-unknown-linux-gnu" /tmp/rust.tar.xz
 EOF
 
 # --- JDK 25 (Eclipse Temurin LTS) --------------------------------------------
@@ -126,6 +177,27 @@ chmod 0755 /staging/bin/gh
 rm -rf "/tmp/gh_${GH_VERSION}_linux_${GH_ARCH}" /tmp/gh.tar.gz
 EOF
 
+# --- Helm ---------------------------------------------------------------------
+# Staged to /usr/local/bin rather than left in /tmp: a helm binary that only exists
+# in /tmp is one `rm -rf /tmp` away from turning a chart-parity test back into a
+# silent skip (see the golden_test.go note on the ARG above).
+RUN <<'EOF'
+set -eu
+case "${TARGETARCH}" in
+  amd64) HELM_ARCH=amd64; HELM_SHA="${HELM_SHA256_AMD64}" ;;
+  arm64) HELM_ARCH=arm64; HELM_SHA="${HELM_SHA256_ARM64}" ;;
+  *) echo "unsupported architecture: ${TARGETARCH}" >&2; exit 1 ;;
+esac
+curl -fsSL --retry 3 -o /tmp/helm.tar.gz \
+  "https://get.helm.sh/helm-v${HELM_VERSION}-linux-${HELM_ARCH}.tar.gz"
+echo "${HELM_SHA}  /tmp/helm.tar.gz" | sha256sum -c -
+mkdir -p /staging/bin
+tar -xzf /tmp/helm.tar.gz -C /tmp
+mv "/tmp/linux-${HELM_ARCH}/helm" /staging/bin/helm
+chmod 0755 /staging/bin/helm
+rm -rf "/tmp/linux-${HELM_ARCH}" /tmp/helm.tar.gz
+EOF
+
 # --- cmuxd-remote (cmux remote daemon, prebuilt by upstream with checksums) ---
 RUN <<'EOF'
 set -eu
@@ -163,6 +235,17 @@ EOF
 # ---------------------------------------------------------------------------
 FROM ${BASE_IMAGE} AS runtime
 
+# Published image version. Both the `:vX.Y.Z` registry tag and the
+# org.opencontainers.image.version label below are derived from it, so a
+# release means editing exactly this line. Deliberately not a per-tool pin like
+# the ARGs below: those version a dependency inside the image, this versions the
+# artifact. Kept in lockstep with Dockerfile.orca's — the two images are one
+# shared, jointly-pinned sandbox pair, so they carry one shared version.
+ARG IMAGE_VERSION=v1.0.0
+# Git SHA of the source tree this image was built from, supplied at build time
+# via --build-arg. Empty when the tree was dirty at build time.
+ARG IMAGE_REVISION=
+
 ARG CMUX_VERSION=0.65.0
 ARG BUN_VERSION=1.4.2
 ARG UV_VERSION=0.12.21
@@ -170,13 +253,30 @@ ARG CLAUDE_CODE_VERSION=2.1.330
 ARG CODEX_VERSION=0.171.0
 ARG OPENCODE_VERSION=1.19.6
 
+LABEL org.opencontainers.image.title="ade-sandbox/cmux" \
+    org.opencontainers.image.description="cmux remote endpoint (cmuxd-remote: unprivileged sshd or WebSocket PTY) on a pinned Go/Rust/JDK/Node toolchain" \
+    org.opencontainers.image.source="https://github.com/syst-m/ai-shared" \
+    org.opencontainers.image.version="${IMAGE_VERSION}" \
+    org.opencontainers.image.revision="${IMAGE_REVISION}"
+
 # No Electron libs / Xvfb needed: cmuxd-remote is a plain Go binary.
+#
+# make + a C toolchain are runtime packages, not builder ones: the sandbox compiles
+# and runs these tools as its own work, and the container has no sudo (it runs as uid
+# 1000), so anything the image doesn't ship is permanently unavailable — a session
+# that needs `make` has to read the Makefile and expand its recipes by hand.
+#   make        repos here drive every documented command through make targets
+#   gcc/libc6-dev  without a cc, Go sets CGO_ENABLED=0 and `go test -race` cannot
+#                  compile at all, so the race tier is unrunnable in the sandbox
+#   ripgrep/fd  the search tools the agent specs and skills assume
+#   fzf/tmux/vim  terminal ergonomics for a session that lives in this box
 RUN <<'EOF'
 set -eu
 apt-get update
 apt-get install -y --no-install-recommends \
   ca-certificates curl jq git openssh-client openssh-server tini \
-  python3.12 python3.12-venv python3-pip
+  python3.12 python3.12-venv python3-pip \
+  make gcc libc6-dev ripgrep fd-find fzf tmux vim
 rm -rf /var/lib/apt/lists/*
 # sshd privilege-separation dir, owned by the unprivileged service user.
 mkdir -p /run/sshd
@@ -185,8 +285,10 @@ EOF
 # Toolchains from builder (root-owned; the service user cannot tamper with them).
 COPY --from=builder /opt/go   /opt/go
 COPY --from=builder /opt/java /opt/java
+COPY --from=builder /opt/rust /opt/rust
 COPY --from=builder /staging/bin/kubectl      /usr/local/bin/kubectl
 COPY --from=builder /staging/bin/gh           /usr/local/bin/gh
+COPY --from=builder /staging/bin/helm         /usr/local/bin/helm
 COPY --from=builder /staging/bin/cmuxd-remote /usr/local/bin/cmuxd-remote
 
 # Bun and uv from their official images (single static binaries).
@@ -222,14 +324,25 @@ groupadd --gid 1000 cmux
 useradd --uid 1000 --gid cmux --create-home --shell /bin/bash cmux
 mkdir -p /home/cmux/workspace /home/cmux/go/bin /home/cmux/.ssh
 chmod 700 /home/cmux/.ssh
+# sshd's key material lives here instead of under $HOME. In the k8s pod $HOME *is*
+# the workspace PVC, and `fsGroup: 1000` makes kubelet re-assert group-writable
+# modes on everything it reconciles — 0660 files, 2770 dirs. sshd's StrictModes
+# rejects a group-readable host key ("Permissions 0660 ... are too open" → "no
+# hostkeys available -- exiting"), and the entrypoint's own `chmod 600` is undone
+# by the next volume ownership pass, not just once. A directory baked into the
+# image layer is never reconciled by the volume, so it keeps the modes it was
+# built with. Owned by cmux:cmux at 700 up front so the entrypoint's
+# mkdir/chmod are idempotent no-ops and can never EPERM under `set -eu`.
+mkdir -p /var/lib/cmux-ssh
+chmod 700 /var/lib/cmux-ssh
 chown -R cmux:cmux /home/cmux
-chown cmux:cmux /run/sshd
+chown cmux:cmux /run/sshd /var/lib/cmux-ssh
 EOF
 
 ENV JAVA_HOME=/opt/java \
     GOROOT=/opt/go \
     GOPATH=/home/cmux/go \
-    PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/opt/go/bin:/opt/java/bin:/opt/node/bin:/home/cmux/.bun/bin:/home/cmux/.local/bin:/home/cmux/go/bin \
+    PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/opt/go/bin:/opt/java/bin:/opt/rust/bin:/opt/node/bin:/home/cmux/.bun/bin:/home/cmux/.local/bin:/home/cmux/go/bin \
     PYTHONUNBUFFERED=1 \
     BUN_INSTALL=/home/cmux/.bun \
     UV_LINK_MODE=copy \
@@ -254,7 +367,12 @@ if [ -n "${CMUX_WS_LEASE_FILE:-}" ]; then
 fi
 
 # Mode 1: SSH endpoint for `cmux ssh -p 2222 cmux@<host>` from the macOS app.
-SSH_DIR="${HOME}/.ssh"
+#
+# SSH_DIR is the image's own directory (/var/lib/cmux-ssh), not $HOME/.ssh: under
+# the k8s pod $HOME is the workspace PVC and fsGroup reconciliation leaves its
+# files group-writable, which sshd's StrictModes rejects. Overridable so a plain
+# `docker run` can still point it at ~/.ssh.
+SSH_DIR="${CMUX_SSH_DIR:-/var/lib/cmux-ssh}"
 mkdir -p "${SSH_DIR}"
 chmod 700 "${SSH_DIR}"
 if [ -n "${CMUX_SSH_PUBLIC_KEY:-}" ]; then
@@ -268,11 +386,16 @@ fi
 chmod 600 "${SSH_DIR}/authorized_keys"
 # Host key: prefer a stable key supplied via CMUX_SSH_HOST_KEY (from the
 # cmux-ssh-host-key Secret) so it survives pod restarts and clients stop
-# needing `ssh-keygen -R` after every rollout. Written here as the service user
-# rather than mounted from the Secret, because a Secret-mounted file is
-# root-owned and sshd running as this non-root user rejects a host key it
-# doesn't own. Falls back to generating one when no Secret is provided (plain
-# `docker run`).
+# needing `ssh-keygen -R` after every rollout.
+#
+# Written here from the env var rather than mounted from the Secret for two
+# reasons, both ownership: a Secret-mounted file is root-owned, and sshd running
+# as this non-root user rejects a host key it doesn't own. And $HOME/.ssh is a
+# fsGroup volume in the pod, so kubelet makes it group-writable — StrictModes
+# then rejects it outright ("Permissions 0660 ... are too open"), and that
+# reconciliation re-asserts itself after every `chmod 600`. On the image's own
+# filesystem neither applies. Falls back to generating one when no Secret is
+# provided (plain `docker run`).
 if [ -n "${CMUX_SSH_HOST_KEY:-}" ]; then
   printf '%s\n' "${CMUX_SSH_HOST_KEY}" > "${SSH_DIR}/host_ed25519_key"
   chmod 600 "${SSH_DIR}/host_ed25519_key"
@@ -307,11 +430,18 @@ for kv in $(env | sed -n 's/^\([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p'); do
   esac
   setenv="$setenv $kv=$v"
 done
+# AuthorizedKeysFile is spelled out because sshd's built-in default is
+# `.ssh/authorized_keys`, resolved against the user's home. Now that the keys
+# live outside $HOME the default would point at a directory nothing ever wrote,
+# and every login would die with `Permission denied (publickey)`.
+# PidFile moves with them: the whole sshd surface in one owned directory, and
+# a pid file kept off the PVC.
 cat > "${SSH_DIR}/sshd_config" <<CFG
 Port ${CMUX_SSH_PORT:-2222}
 ListenAddress 0.0.0.0
 HostKey ${SSH_DIR}/host_ed25519_key
-PidFile ${HOME}/.sshd.pid
+AuthorizedKeysFile ${SSH_DIR}/authorized_keys
+PidFile ${SSH_DIR}/sshd.pid
 PermitRootLogin no
 PasswordAuthentication no
 PubkeyAuthentication yes

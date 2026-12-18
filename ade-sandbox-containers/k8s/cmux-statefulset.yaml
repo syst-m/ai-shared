@@ -44,13 +44,24 @@ spec:
       # Seeds ~/.codex and ~/.claude from the ConfigMap. The config files must
       # land in a *writable* directory — the CLIs write state (sessions, history,
       # ~/.claude.json) alongside them, so mounting the ConfigMap read-only
-      # straight onto ~/.claude breaks them. emptyDir + copy-if-absent keeps them
-      # writable, and the "if absent" test means a real home-dir volume (later)
-      # wins over the seeded default instead of being clobbered by it.
+      # straight onto ~/.claude breaks them. copy-if-absent keeps them writable,
+      # and the "if absent" test means a real home-dir volume wins over the seeded
+      # default instead of being clobbered by it — which is now literally the case
+      # for the whole home dir (workspace PVC, subPath: home), ~/.codex included:
+      # codex writes sessions/ and session_index.jsonl there, so it is history
+      # worth persisting rather than drift worth discarding. The same no-clobber
+      # rule seeds the image's shell dotfiles from /etc/skel into the PVC-backed
+      # home, so a genuinely fresh PVC still comes up with a working shell
+      # environment without a manual migration.
       initContainers:
         - name: seed-agent-config
-          image: 10.10.111.134:5000/ade-sandbox/cmux:latest
-          imagePullPolicy: Always
+          # :v1.0.0 names a specific published version rather than a moving
+          # target; IfNotPresent is correct because a versioned tag is immutable.
+          # Dockerfile.cmux's `ARG IMAGE_VERSION` is the source of truth — bump
+          # there, then here, so the init container and the main container never
+          # mix versions.
+          image: 10.10.111.134:5000/ade-sandbox/cmux:v1.0.0
+          imagePullPolicy: IfNotPresent
           command: ["bash", "-c"]
           args:
             - |
@@ -58,15 +69,22 @@ spec:
               # set for a container whose USER comes from the image config.
               set -eu
               home=/home/cmux
+              # Seed the image's shell dotfiles into the PVC-backed home. -n (no-clobber) so an
+              # existing file on the PVC always wins over /etc/skel, matching the copy-if-absent
+              # policy the codex/claude config seeds below already use.
+              cp -an /etc/skel/. "$home"/ 2>/dev/null || true
               mkdir -p "$home/.codex" "$home/.claude"
               [ -f "$home/.codex/config.toml" ]   || cp /opt/agent-config/codex-config.toml "$home/.codex/config.toml"
               [ -f "$home/.claude/settings.json" ] || cp /opt/agent-config/claude-settings.json "$home/.claude/settings.json"
               ls -l "$home/.codex/config.toml" "$home/.claude/settings.json"
-              # Only files destined for a mounted path belong here: anything this
-              # container writes to a bare $HOME path lives on the init
-              # container's own filesystem layer and dies when it exits. That is
-              # why ~/.mcp.json is mounted directly (mcp-config below) instead
-              # of copied.
+              # Only files destined for a mounted path belong here. $HOME is
+              # mounted (the workspace PVC, subPath: home), so the codex/claude
+              # copies below persist. ~/.mcp.json is mounted directly
+              # (mcp-config below) instead of copied: the subPath mount keeps it
+              # byte-identical to the ConfigMap and read-only, unable to drift —
+              # a copy would now persist too, but it could be edited into drift.
+              # (Before $HOME became a volume it could not persist at all: it
+              # would have landed on the init container's own layer and died.)
           # No fsGroup here — it's pod-level only (set above), and kubelet
           # applies it to the emptyDirs so uid/gid 1000 can write them.
           securityContext:
@@ -77,14 +95,24 @@ spec:
             - name: agent-config
               mountPath: /opt/agent-config
               readOnly: true
-            - name: codex-config
-              mountPath: /home/cmux/.codex
-            - name: claude-config
-              mountPath: /home/cmux/.claude
+            # No codex-config mount here: ~/.codex now lives on the PVC below
+            # (subPath: home), so `mkdir -p` and the copy-if-absent create it in
+            # the persistent home instead of over a throwaway emptyDir that the
+            # main container would have had to mount again.
+            # The same PVC the main container mounts as $HOME, so the seed runs
+            # against the real persistent directory: the copy-if-absent write
+            # lands on the PVC, and on the next pod the "if absent" test sees the
+            # settings.json that is already there instead of re-seeding it.
+            - name: workspace
+              mountPath: /home/cmux
+              subPath: home
       containers:
         - name: cmux
-          image: 10.10.111.134:5000/ade-sandbox/cmux:latest
-          imagePullPolicy: Always
+          # :v1.0.0 names a specific published version rather than a moving
+          # target; IfNotPresent is correct because a versioned tag is immutable.
+          # Dockerfile.cmux's `ARG IMAGE_VERSION` is the source of truth.
+          image: 10.10.111.134:5000/ade-sandbox/cmux:v1.0.0
+          imagePullPolicy: IfNotPresent
           ports:
             - name: ssh
               containerPort: 2222
@@ -97,8 +125,10 @@ spec:
                   name: cmux-ssh-key
                   key: publicKey
             # Stable sshd host keypair (see k8s/create-host-key-secret.sh). The
-            # entrypoint writes these into ~/.ssh so the fingerprint survives pod
-            # restarts. optional: true keeps the pod schedulable on a cluster
+            # entrypoint writes these into /var/lib/cmux-ssh — a directory on the
+            # image's own filesystem, not under $HOME — so the fingerprint survives
+            # pod restarts *and* sshd's StrictModes accepts the mode the entrypoint
+            # sets. optional: true keeps the pod schedulable on a cluster
             # without the Secret yet, where the entrypoint falls back to generating.
             - name: CMUX_SSH_HOST_KEY
               valueFrom:
@@ -147,25 +177,76 @@ spec:
           envFrom:
             - configMapRef:
                 name: ade-agent-env
-          # Only ~/workspace is persistent. Note $HOME/.ssh is therefore
-          # ephemeral: the sshd host key is regenerated on every pod start, so
-          # clear the stale entry from your known_hosts after a rebuild:
+          # ~/workspace and $HOME are persistent — one PVC, mounted twice. The
+          # home dir is the workspace PVC at subPath: home, so ~/.claude,
+          # ~/.codex and ~/.config all survive a pod replacement.
+          # ~/.ssh does not: sshd's key material (host key, authorized_keys,
+          # sshd_config, pid file) lives in /var/lib/cmux-ssh on the image's own
+          # filesystem, rewritten by the entrypoint from the Secrets above on every
+          # start. Not persistence — modes. $HOME is an fsGroup volume, so kubelet
+          # re-asserts group-writable modes on it; sshd's StrictModes rejects a
+          # group-readable host key ("Permissions 0660 ... are too open") and the
+          # entrypoint's chmod 600 gets reconciled away. Nothing there needs to
+          # outlive the pod, so it lives where no volume ever touches it.
+          # The sshd host key comes from the cmux-ssh-host-key Secret (see the
+          # env block above), so the fingerprint is stable across pod restarts
+          # and no known_hosts cleanup is needed after a rollout. On a cluster
+          # without that Secret the entrypoint generates a throwaway key and the
+          # old ritual applies again:
           #   ssh-keygen -R '[10.10.111.139]:2222'
-          #
-          # ~/.codex and ~/.claude are emptyDir-backed (seeded by the init
-          # container), so they also reset on pod replacement — see the note on
-          # home-dir persistence in k8s/README.md.
+          # (k8s/sandbox-reconnect.sh automates exactly that much of the ritual.)
           volumeMounts:
+            # The PVC root, mounted bare: this is where the git clones live
+            # (~/workspace/git-ai-shared), and Claude Code keys its transcripts by
+            # cwd slug, so this path must not move.
             - name: workspace
               mountPath: /home/cmux/workspace
-            - name: codex-config
-              mountPath: /home/cmux/.codex
-            - name: claude-config
-              mountPath: /home/cmux/.claude
+            # The same PVC again, one directory in: the home dir itself. Mounting
+            # the PVC at $HOME persists ~/.claude (transcripts, plus the sessions/
+            # pid->session map and history.jsonl), ~/.codex, ~/.config, ~/.npm,
+            # shell history and go install output in one edit. ~/.claude.json
+            # comes along too. It is a sibling of ~/.claude, written at $HOME on
+            # Claude Code's first run — absent from a home dir that has never run
+            # an agent — and $HOME being the volume is the only reason it survives.
+            # This is the "move the
+            # whole home dir to a volume" fix the k8s README used to reject as too
+            # expensive — it's free now, because volumeMounts[].subPath lets one
+            # PVC serve several mount paths and spec.volumeClaimTemplates (which IS
+            # immutable, needing delete --cascade=orphan to change) stays untouched.
+            - name: workspace
+              mountPath: /home/cmux
+              subPath: home
+            # No .ssh mount here any more. It was an emptyDir, and that emptyDir
+            # was what put this pod into CrashLoopBackOff: the kubelet creates an
+            # emptyDir root:fsGroup — mode 2777, owner root — and the entrypoint
+            # ran `chmod 700 "$HOME/.ssh"` under `set -eu`. uid 1000 is not the
+            # owner, chmod failed with EPERM, and the container died before sshd
+            # ever listened. `|| true` in the entrypoint would have stopped the
+            # crash but left the directory 2777, which sshd's StrictModes then
+            # rejects; the fix belongs in the spec.
+            # Moving it onto the PVC stopped the crash but not the mode problem:
+            # fsGroup makes the volume group-writable, and a 0660 host key in
+            # ~/.ssh is exactly what StrictModes rejects — same rejection, one
+            # step later. So sshd's files left $HOME altogether: the entrypoint
+            # now writes them to /var/lib/cmux-ssh in the image layer, which no
+            # fsGroup reconciliation ever touches. The image bakes a
+            # /home/cmux/.ssh of its own, but the subPath mount masks it: any
+            # ~/.ssh visible in the container is a leftover from earlier
+            # entrypoint runs, and sshd ignores it either way.
+            #
+            # The old justification for the emptyDir ("nothing to persist, and a
+            # PVC-backed one would duplicate the authorized key") was backward —
+            # a PVC-backed ~/.ssh does mean the entrypoint's unguarded `>>`
+            # appends the public key once per boot. Harmless to sshd, which takes
+            # the first matching line, and one line per restart — and now moot,
+            # since each pod starts from a fresh image layer rather than an
+            # authorized_keys that outlived the last one.
             # Claude Code reads ~/.mcp.json as user-scoped MCP config, on top of
             # any .mcp.json in an opened project root. Mounted as a single file
-            # (subPath) rather than seeded by the init container, because a bare
-            # $HOME path is not a volume.
+            # (subPath) rather than seeded by the init container: a copy would
+            # now persist — $HOME is the PVC — but the mount keeps the file
+            # byte-identical to the ConfigMap, read-only, and unable to drift,
+            # and it's what worked before $HOME itself became a volume.
             - name: mcp-config
               mountPath: /home/cmux/.mcp.json
               subPath: .mcp.json
@@ -176,9 +257,10 @@ spec:
             # global preferences — no NPU routing, no agent-library pointer —
             # and cannot spawn any of the named subagents.
             #
-            # subPath mounts, like .mcp.json above: ~/.claude is an emptyDir, so
-            # mounting a ConfigMap over the whole directory would hide the seeded
-            # settings.json and the CLI's own runtime state. Both files are
+            # subPath mounts, like .mcp.json above: ~/.claude is a volume (the
+            # workspace PVC), so mounting a ConfigMap over the whole directory
+            # would hide the seeded settings.json and the CLI's own persistent
+            # state (projects/, sessions/, history.jsonl). Both files are
             # read-only by nature — Claude Code reads them, never writes.
             - name: claude-user-config
               mountPath: /home/cmux/.claude/CLAUDE.md
@@ -203,6 +285,17 @@ spec:
             # re-derives work the skill already encodes.
             - name: claude-skills
               mountPath: /home/cmux/.claude/skills
+              readOnly: true
+            # The preStop snapshot tool, from ConfigMap sandbox-sessionctl
+            # (k8s/sessionctl.yaml, generated from k8s/sessionctl.sh). A ConfigMap
+            # rather than a Dockerfile COPY so the resume logic can be fixed and
+            # rolled out without rebuilding the image — the same file both
+            # sandboxes share. defaultMode is set on the volume below, which is
+            # where the exec bit comes from. Mounted read-only over a single file
+            # path: it writes nothing into /opt/sandbox.
+            - name: sandbox-sessionctl
+              mountPath: /opt/sandbox/sessionctl.sh
+              subPath: sessionctl.sh
               readOnly: true
           startupProbe:
             tcpSocket:
@@ -237,14 +330,41 @@ spec:
             limits:
               cpu: 4000m
               memory: 16Gi
+          # Snapshot the agent state onto the PVC before the pod goes away.
+          # preStop runs *before* SIGTERM, so the cmux server is still alive when
+          # it enumerates terminals — and it is the only moment the workspace
+          # names, cwds and running agent argv are all readable. The `|| true`
+          # keeps a broken snapshot from blocking termination; sessionctl.sh
+          # already exits 0 on a partial manifest.
+          #
+          # The whole hook must fit inside terminationGracePeriodSeconds (30):
+          # sessionctl.sh bounds its own server stop with `timeout 10`.
+          lifecycle:
+            preStop:
+              exec:
+                command: ["/bin/sh", "-c", "/opt/sandbox/sessionctl.sh snapshot || true"]
       volumes:
         - name: agent-config
           configMap:
             name: ade-agent-files
-        - name: codex-config
-          emptyDir: {}
-        - name: claude-config
-          emptyDir: {}
+        # The preStop snapshot tool. No codex-config entry: ~/.codex is part of
+        # the workspace PVC above, not an emptyDir of its own (it holds codex
+        # sessions, which is history).
+        - name: sandbox-sessionctl
+          configMap:
+            name: sandbox-sessionctl
+            defaultMode: 0755
+        # There is no claude-config entry: the home dir is the workspace PVC
+        # mounted at subPath: home (see volumeMounts) — the reason Claude Code
+        # transcripts survive a pod replacement. No separate volume entry is
+        # needed for it: one volume may be mounted at several paths in the same
+        # container. Nor is there an ssh emptyDir: sshd's key material isn't
+        # mounted at all — the entrypoint writes it to /var/lib/cmux-ssh on the
+        # image's own filesystem, because on the PVC fsGroup leaves it
+        # group-writable and sshd's StrictModes rejects a group-readable host
+        # key. The emptyDir was the earlier crash — root-owned 2777, so the
+        # entrypoint's `chmod 700 "$HOME/.ssh"` failed under `set -eu` — and it
+        # was the only emptyDir left in this spec.
         # Projects just the one key, renamed: mcp.json -> .mcp.json.
         - name: mcp-config
           configMap:

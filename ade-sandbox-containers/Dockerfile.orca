@@ -5,9 +5,16 @@
 # Base: Ubuntu 24.04 (noble) — ships Python 3.12 in main and the t64-suffixed
 # Electron libraries that `orca serve` requires (per the Orca headless Linux guide).
 #
-# Build (multi-arch, push to registry):
+# Build (multi-arch, publish to registry — tags latest + the version + the SHA):
+#   V=$(grep -m1 '^ARG IMAGE_VERSION=' Dockerfile.orca | cut -d= -f2)
+#   REV=$(git rev-parse --short HEAD)
+#   # IMAGE_REVISION must be the SHA of *committed* source; on a dirty tree leave
+#   # it empty rather than claim a SHA the built sources don't match.
 #   docker buildx build --builder multi-arch --platform linux/amd64,linux/arm64 \
-#     -t 10.10.111.134:5000/ade-sandbox/orca:latest --push -f Dockerfile.orca .
+#     --build-arg IMAGE_VERSION="$V" --build-arg IMAGE_REVISION="$REV" \
+#     -t 10.10.111.134:5000/ade-sandbox/orca:latest \
+#     -t 10.10.111.134:5000/ade-sandbox/orca:"$V" \
+#     -t 10.10.111.134:5000/ade-sandbox/orca:"$REV" --push -f Dockerfile.orca .
 #
 # Run (unprivileged; tini inside the image acts as PID 1 / init):
 #   docker run -d --name orca-runtime \
@@ -23,6 +30,10 @@
 #     profile that allows unshare(CLONE_NEWUSER) and unset the variable.
 #   - For full reproducibility, replace image tags below with digests
 #     (docker buildx imagetools inspect <image> -> repo@sha256:...).
+#
+# Image version: v1.0.0 — declared by `ARG IMAGE_VERSION` in the runtime stage
+# below rather than invented by the build command, and kept in lockstep with
+# Dockerfile.cmux.
 
 ARG BASE_IMAGE=ubuntu:24.04
 
@@ -56,10 +67,24 @@ ARG NODE_VERSION=24.21.0
 ARG NODE_SHA256_AMD64=6e1db87ef58b8819e5d5402eff1536491b18edd8eb7bee5ef7897876e88dc5ff
 ARG NODE_SHA256_ARM64=724282c3b43aec998aa9527380465b45d229e021b58035f5f4f63095eabfe5d5
 
+# Helm 3, pinned. 3.19.0 and not 4.x: the golden tests in the repos this sandbox
+# builds were written against helm 3's template output, and helm 4 reformats it —
+# upgrading the image to helm 4 turns those tests red without the chart changing.
+ARG HELM_VERSION=3.19.0
+ARG HELM_SHA256_AMD64=a7f81ce08007091b86d8bd696eb4d86b8d0f2e1b9f6c714be62f82f96a594496
+ARG HELM_SHA256_ARM64=440cf7add0aee27ebc93fada965523c1dc2e0ab340d4348da2215737fc0d76ad
+
+# Rust, pinned to the current stable from channel-rust-stable.toml. The hashes are
+# the manifest's per-target `xz_hash`, i.e. the checksum of the exact .tar.xz
+# downloaded below — not of the .tar.gz an installer would fetch.
+ARG RUST_VERSION=1.100.1
+ARG RUST_SHA256_AMD64=cf0d1dc00dbccc0bc63ec0bdb3da8bafe3e969cb3fbfa36dc5e6205467a50fea
+ARG RUST_SHA256_ARM64=480fe52727ce7372f0b2597c24e462bb3f25d1dc534a05c3e003cf7254e69153
+
 RUN <<'EOF'
 set -eu
 apt-get update
-apt-get install -y --no-install-recommends ca-certificates curl file
+apt-get install -y --no-install-recommends ca-certificates curl file xz-utils
 rm -rf /var/lib/apt/lists/*
 EOF
 
@@ -77,6 +102,32 @@ echo "${GO_SHA}  /tmp/go.tar.gz" | sha256sum -c -
 mkdir -p /opt/go
 tar -xzf /tmp/go.tar.gz -C /opt/go --strip-components=1
 rm /tmp/go.tar.gz
+EOF
+
+# --- Rust (the rust component tarball: rustc + cargo + std) -------------------
+# Pinned by version+checksum instead of going through rustup-init, whose own
+# database would resolve "stable" to whatever is current at build time.
+#
+# The tarball is a rust-installer *bundle* (rustc/, cargo/, rust-std-*/,
+# clippy-preview/, install.sh), not a flat bin/+lib/ tree. `tar --strip-components=1
+# -C /opt/rust` therefore yields /opt/rust/rustc/bin/rustc and never creates
+# /opt/rust/bin: the build exits 0, the checksum passes, the COPY lands, and rustc is
+# still missing from PATH. install.sh is what rustup itself runs, and it lays down the
+# bin/ + lib/ + lib/rustlib/ layout rustc's $ORIGIN/../lib RPATH requires.
+RUN <<'EOF'
+set -eu
+case "${TARGETARCH}" in
+  amd64) RUST_ARCH=x86_64;   RUST_SHA="${RUST_SHA256_AMD64}" ;;
+  arm64) RUST_ARCH=aarch64;  RUST_SHA="${RUST_SHA256_ARM64}" ;;
+  *) echo "unsupported architecture: ${TARGETARCH}" >&2; exit 1 ;;
+esac
+curl -fsSL --retry 3 -o /tmp/rust.tar.xz \
+  "https://static.rust-lang.org/dist/rust-${RUST_VERSION}-${RUST_ARCH}-unknown-linux-gnu.tar.xz"
+echo "${RUST_SHA}  /tmp/rust.tar.xz" | sha256sum -c -
+tar -xJf /tmp/rust.tar.xz -C /tmp
+"/tmp/rust-${RUST_VERSION}-${RUST_ARCH}-unknown-linux-gnu/install.sh" \
+  --prefix=/opt/rust --disable-ldconfig
+rm -rf "/tmp/rust-${RUST_VERSION}-${RUST_ARCH}-unknown-linux-gnu" /tmp/rust.tar.xz
 EOF
 
 # --- JDK 25 (Eclipse Temurin LTS) --------------------------------------------
@@ -150,6 +201,27 @@ chmod 0755 /staging/bin/gh
 rm -rf "/tmp/gh_${GH_VERSION}_linux_${GH_ARCH}" /tmp/gh.tar.gz
 EOF
 
+# --- Helm ---------------------------------------------------------------------
+# Staged to /usr/local/bin rather than left in /tmp: a helm binary that only exists
+# in /tmp is one `rm -rf /tmp` away from turning a chart-parity test back into a
+# silent skip (see the golden_test.go note on the ARG above).
+RUN <<'EOF'
+set -eu
+case "${TARGETARCH}" in
+  amd64) HELM_ARCH=amd64; HELM_SHA="${HELM_SHA256_AMD64}" ;;
+  arm64) HELM_ARCH=arm64; HELM_SHA="${HELM_SHA256_ARM64}" ;;
+  *) echo "unsupported architecture: ${TARGETARCH}" >&2; exit 1 ;;
+esac
+curl -fsSL --retry 3 -o /tmp/helm.tar.gz \
+  "https://get.helm.sh/helm-v${HELM_VERSION}-linux-${HELM_ARCH}.tar.gz"
+echo "${HELM_SHA}  /tmp/helm.tar.gz" | sha256sum -c -
+mkdir -p /staging/bin
+tar -xzf /tmp/helm.tar.gz -C /tmp
+mv "/tmp/linux-${HELM_ARCH}/helm" /staging/bin/helm
+chmod 0755 /staging/bin/helm
+rm -rf "/tmp/linux-${HELM_ARCH}" /tmp/helm.tar.gz
+EOF
+
 # --- Node.js LTS (npm is the distribution channel for the agent CLIs) --------
 RUN <<'EOF'
 set -eu
@@ -171,6 +243,17 @@ EOF
 # ---------------------------------------------------------------------------
 FROM ${BASE_IMAGE} AS runtime
 
+# Published image version. Both the `:vX.Y.Z` registry tag and the
+# org.opencontainers.image.version label below are derived from it, so a
+# release means editing exactly this line. Deliberately not a per-tool pin like
+# the ARGs below: those version a dependency inside the image, this versions the
+# artifact. Kept in lockstep with Dockerfile.cmux's — the two images are one
+# shared, jointly-pinned sandbox pair, so they carry one shared version.
+ARG IMAGE_VERSION=v1.0.0
+# Git SHA of the source tree this image was built from, supplied at build time
+# via --build-arg. Empty when the tree was dirty at build time.
+ARG IMAGE_REVISION=
+
 ARG GO_VERSION=1.26.8
 ARG JDK_VERSION=25.0.4.1+1
 ARG ORCA_VERSION=v1.4.223
@@ -180,14 +263,32 @@ ARG CLAUDE_CODE_VERSION=2.1.330
 ARG CODEX_VERSION=0.171.0
 ARG OPENCODE_VERSION=1.19.6
 
+LABEL org.opencontainers.image.title="ade-sandbox/orca" \
+    org.opencontainers.image.description="Orca headless server (orca-ide serve) on a pinned Go/Rust/JDK/Node toolchain" \
+    org.opencontainers.image.source="https://github.com/syst-m/ai-shared" \
+    org.opencontainers.image.version="${IMAGE_VERSION}" \
+    org.opencontainers.image.revision="${IMAGE_REVISION}"
+
 # Runtime deps only: xvfb (Orca auto-starts it headless), the Electron shared
 # libraries (Ubuntu 24.04 t64 names), plus basic sandbox ergonomics.
+#
+# make + a C toolchain are runtime packages, not builder ones: the sandbox compiles
+# and runs these tools as its own work, and the container has no sudo (it runs as uid
+# 1000), so anything the image doesn't ship is permanently unavailable.
+#   make        repos here drive every documented command through make targets
+#   gcc/libc6-dev  without a cc, Go sets CGO_ENABLED=0 and `go test -race` cannot
+#                  compile at all, so the race tier is unrunnable in the sandbox
+#   ripgrep/fd  the search tools the agent specs and skills assume
+#   fzf/tmux/vim  terminal ergonomics for a session that lives in this box
+# Kept identical to Dockerfile.cmux's set: the two images advertise one shared
+# pinned toolchain, so a tool added to one belongs in both.
 RUN <<'EOF'
 set -eu
 apt-get update
 apt-get install -y --no-install-recommends \
   ca-certificates curl jq git openssh-client tini \
   python3.12 python3.12-venv python3-pip \
+  make gcc libc6-dev ripgrep fd-find fzf tmux vim \
   xvfb libgtk-3-0t64 libnss3 libatk1.0-0t64 libatk-bridge2.0-0t64 \
   libgbm1 libasound2t64 libxtst6 libcups2t64 libdrm2 libxkbcommon0 \
   libpango-1.0-0 libcairo2 libatspi2.0-0t64 libxcomposite1 libxdamage1 \
@@ -198,9 +299,11 @@ EOF
 # Toolchains from builder (root-owned; the service user cannot tamper with them).
 COPY --from=builder /opt/go   /opt/go
 COPY --from=builder /opt/java /opt/java
+COPY --from=builder /opt/rust /opt/rust
 COPY --from=builder /stage/opt/Orca /opt/Orca
 COPY --from=builder /staging/bin/kubectl /usr/local/bin/kubectl
 COPY --from=builder /staging/bin/gh     /usr/local/bin/gh
+COPY --from=builder /staging/bin/helm   /usr/local/bin/helm
 
 # Bun and uv from their official images (single static binaries).
 COPY --from=oven/bun:1.4.2            /usr/local/bin/bun /usr/local/bin/bun
@@ -240,7 +343,7 @@ EOF
 ENV JAVA_HOME=/opt/java \
     GOROOT=/opt/go \
     GOPATH=/home/orca/go \
-    PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/opt/go/bin:/opt/java/bin:/opt/node/bin:/home/orca/.bun/bin:/home/orca/.local/bin:/home/orca/go/bin \
+    PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/opt/go/bin:/opt/java/bin:/opt/rust/bin:/opt/node/bin:/home/orca/.bun/bin:/home/orca/.local/bin:/home/orca/go/bin \
     LIBGL_ALWAYS_SOFTWARE=1 \
     PYTHONUNBUFFERED=1 \
     BUN_INSTALL=/home/orca/.bun \
