@@ -9,8 +9,8 @@
 #
 #   1. SSH mode (default): sshd on :2222 (run by the unprivileged user).
 #      Drive it from the macOS app with:  cmux ssh -p 2222 cmux@<host>
-#      Requires an authorized key: mount ~/.ssh/authorized_keys or set
-#      CMUX_SSH_PUBLIC_KEY="<your pub key>".
+#      Requires an authorized key: set CMUX_SSH_PUBLIC_KEY="<your pub key>"
+#      (or drop a file at /var/lib/cmux-ssh/authorized_keys before starting).
 #
 #   2. WebSocket PTY mode (cloud-image path): set CMUX_WS_LEASE_FILE to a
 #      backend-written lease file; runs `cmuxd-remote serve --ws` on :7777.
@@ -296,8 +296,19 @@ groupadd --gid 1000 cmux
 useradd --uid 1000 --gid cmux --create-home --shell /bin/bash cmux
 mkdir -p /home/cmux/workspace /home/cmux/go/bin /home/cmux/.ssh
 chmod 700 /home/cmux/.ssh
+# sshd's key material lives here instead of under $HOME. In the k8s pod $HOME *is*
+# the workspace PVC, and `fsGroup: 1000` makes kubelet re-assert group-writable
+# modes on everything it reconciles — 0660 files, 2770 dirs. sshd's StrictModes
+# rejects a group-readable host key ("Permissions 0660 ... are too open" → "no
+# hostkeys available -- exiting"), and the entrypoint's own `chmod 600` is undone
+# by the next volume ownership pass, not just once. A directory baked into the
+# image layer is never reconciled by the volume, so it keeps the modes it was
+# built with. Owned by cmux:cmux at 700 up front so the entrypoint's
+# mkdir/chmod are idempotent no-ops and can never EPERM under `set -eu`.
+mkdir -p /var/lib/cmux-ssh
+chmod 700 /var/lib/cmux-ssh
 chown -R cmux:cmux /home/cmux
-chown cmux:cmux /run/sshd
+chown cmux:cmux /run/sshd /var/lib/cmux-ssh
 EOF
 
 ENV JAVA_HOME=/opt/java \
@@ -328,7 +339,12 @@ if [ -n "${CMUX_WS_LEASE_FILE:-}" ]; then
 fi
 
 # Mode 1: SSH endpoint for `cmux ssh -p 2222 cmux@<host>` from the macOS app.
-SSH_DIR="${HOME}/.ssh"
+#
+# SSH_DIR is the image's own directory (/var/lib/cmux-ssh), not $HOME/.ssh: under
+# the k8s pod $HOME is the workspace PVC and fsGroup reconciliation leaves its
+# files group-writable, which sshd's StrictModes rejects. Overridable so a plain
+# `docker run` can still point it at ~/.ssh.
+SSH_DIR="${CMUX_SSH_DIR:-/var/lib/cmux-ssh}"
 mkdir -p "${SSH_DIR}"
 chmod 700 "${SSH_DIR}"
 if [ -n "${CMUX_SSH_PUBLIC_KEY:-}" ]; then
@@ -342,11 +358,16 @@ fi
 chmod 600 "${SSH_DIR}/authorized_keys"
 # Host key: prefer a stable key supplied via CMUX_SSH_HOST_KEY (from the
 # cmux-ssh-host-key Secret) so it survives pod restarts and clients stop
-# needing `ssh-keygen -R` after every rollout. Written here as the service user
-# rather than mounted from the Secret, because a Secret-mounted file is
-# root-owned and sshd running as this non-root user rejects a host key it
-# doesn't own. Falls back to generating one when no Secret is provided (plain
-# `docker run`).
+# needing `ssh-keygen -R` after every rollout.
+#
+# Written here from the env var rather than mounted from the Secret for two
+# reasons, both ownership: a Secret-mounted file is root-owned, and sshd running
+# as this non-root user rejects a host key it doesn't own. And $HOME/.ssh is a
+# fsGroup volume in the pod, so kubelet makes it group-writable — StrictModes
+# then rejects it outright ("Permissions 0660 ... are too open"), and that
+# reconciliation re-asserts itself after every `chmod 600`. On the image's own
+# filesystem neither applies. Falls back to generating one when no Secret is
+# provided (plain `docker run`).
 if [ -n "${CMUX_SSH_HOST_KEY:-}" ]; then
   printf '%s\n' "${CMUX_SSH_HOST_KEY}" > "${SSH_DIR}/host_ed25519_key"
   chmod 600 "${SSH_DIR}/host_ed25519_key"
@@ -381,11 +402,18 @@ for kv in $(env | sed -n 's/^\([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p'); do
   esac
   setenv="$setenv $kv=$v"
 done
+# AuthorizedKeysFile is spelled out because sshd's built-in default is
+# `.ssh/authorized_keys`, resolved against the user's home. Now that the keys
+# live outside $HOME the default would point at a directory nothing ever wrote,
+# and every login would die with `Permission denied (publickey)`.
+# PidFile moves with them: the whole sshd surface in one owned directory, and
+# a pid file kept off the PVC.
 cat > "${SSH_DIR}/sshd_config" <<CFG
 Port ${CMUX_SSH_PORT:-2222}
 ListenAddress 0.0.0.0
 HostKey ${SSH_DIR}/host_ed25519_key
-PidFile ${HOME}/.sshd.pid
+AuthorizedKeysFile ${SSH_DIR}/authorized_keys
+PidFile ${SSH_DIR}/sshd.pid
 PermitRootLogin no
 PasswordAuthentication no
 PubkeyAuthentication yes

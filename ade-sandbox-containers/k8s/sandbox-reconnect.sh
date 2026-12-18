@@ -268,8 +268,8 @@ if ! ssh_probe; then
             *"permission denied (publickey)"*)
               die "ssh auth probe failed: Permission denied (publickey).
 
-The sandbox rejected the key. ~/.ssh/authorized_keys in the pod is derived
-from the 'cmux-ssh-key' Secret (key: publicKey) on every start, so check
+The sandbox rejected the key. /var/lib/cmux-ssh/authorized_keys in the pod is
+derived from the 'cmux-ssh-key' Secret (key: publicKey) on every start, so check
 the Secret still holds the public half of the key this machine authenticates
 with, and re-apply the deployment if it has drifted (ade-sandbox-deploy
 skill):
@@ -289,8 +289,8 @@ $ssh_err"
     *"permission denied (publickey)"*)
       die "ssh auth probe failed: Permission denied (publickey).
 
-The sandbox rejected the key. ~/.ssh/authorized_keys in the pod is derived
-from the 'cmux-ssh-key' Secret (key: publicKey) on every start, so check
+The sandbox rejected the key. /var/lib/cmux-ssh/authorized_keys in the pod is
+derived from the 'cmux-ssh-key' Secret (key: publicKey) on every start, so check
 the Secret still holds the public half of the key this machine authenticates
 with, and re-apply the deployment if it has drifted (ade-sandbox-deploy
 skill):

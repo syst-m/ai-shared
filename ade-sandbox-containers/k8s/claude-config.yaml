@@ -1233,12 +1233,18 @@ data:
 
     ### Host key rotation
 
-    `~/.ssh` inside the pod is **ephemeral** — a deliberate `emptyDir` — but the
-    sshd host key now comes from the `cmux-ssh-host-key` Secret, so the
-    fingerprint survives pod restarts. On a cluster without that Secret the
-    entrypoint generates a throwaway key, and every pod replacement fails the next
-    SSH connection with `REMOTE HOST IDENTIFICATION HAS CHANGED` until the stale
-    entry is removed:
+    sshd's files (`host_ed25519_key`, `authorized_keys`, `sshd_config`, the pid
+    file) live in `/var/lib/cmux-ssh` — the image's own filesystem, not
+    `~/.ssh`. It is off the home-dir PVC because `fsGroup` leaves a PVC
+    group-writable and sshd's StrictModes rejects a group-readable host key.
+
+    Because the host key comes from the `cmux-ssh-host-key` Secret, the
+    fingerprint survives pod restarts: a rollout does **not** rotate it, and no
+    `ssh-keygen -R` is needed after one. You only need to clear it for a pod that
+    predates the Secret — or on a cluster without it, where the entrypoint
+    generates a throwaway key. Then every pod replacement fails the next SSH
+    connection with `REMOTE HOST IDENTIFICATION HAS CHANGED` until the stale entry
+    is removed:
 
     ```sh
     ssh-keygen -R '[10.10.111.139]:2222'
@@ -1327,7 +1333,7 @@ data:
       sandbox is down or stale; this skill assumes a running `cmux-dev-0`.
     - `k8s/sandbox-reconnect.sh` — the script that automates everything above.
     - `k8s/README.md` — the persistent home-dir layout (`subPath: home`) and the
-      `~/.ssh` emptyDir note behind the host-key ritual.
+      ssh directory note (`/var/lib/cmux-ssh`) behind the host-key ritual.
   decision-gate__SKILL.md: |
     ---
     name: decision-gate

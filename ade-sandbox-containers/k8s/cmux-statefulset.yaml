@@ -117,8 +117,10 @@ spec:
                   name: cmux-ssh-key
                   key: publicKey
             # Stable sshd host keypair (see k8s/create-host-key-secret.sh). The
-            # entrypoint writes these into ~/.ssh so the fingerprint survives pod
-            # restarts. optional: true keeps the pod schedulable on a cluster
+            # entrypoint writes these into /var/lib/cmux-ssh — a directory on the
+            # image's own filesystem, not under $HOME — so the fingerprint survives
+            # pod restarts *and* sshd's StrictModes accepts the mode the entrypoint
+            # sets. optional: true keeps the pod schedulable on a cluster
             # without the Secret yet, where the entrypoint falls back to generating.
             - name: CMUX_SSH_HOST_KEY
               valueFrom:
@@ -169,7 +171,15 @@ spec:
                 name: ade-agent-env
           # ~/workspace and $HOME are persistent — one PVC, mounted twice. The
           # home dir is the workspace PVC at subPath: home, so ~/.claude,
-          # ~/.codex, ~/.config and ~/.ssh all survive a pod replacement.
+          # ~/.codex and ~/.config all survive a pod replacement.
+          # ~/.ssh does not: sshd's key material (host key, authorized_keys,
+          # sshd_config, pid file) lives in /var/lib/cmux-ssh on the image's own
+          # filesystem, rewritten by the entrypoint from the Secrets above on every
+          # start. Not persistence — modes. $HOME is an fsGroup volume, so kubelet
+          # re-asserts group-writable modes on it; sshd's StrictModes rejects a
+          # group-readable host key ("Permissions 0660 ... are too open") and the
+          # entrypoint's chmod 600 gets reconciled away. Nothing there needs to
+          # outlive the pod, so it lives where no volume ever touches it.
           # The sshd host key comes from the cmux-ssh-host-key Secret (see the
           # env block above), so the fingerprint is stable across pod restarts
           # and no known_hosts cleanup is needed after a rollout. On a cluster
@@ -201,20 +211,28 @@ spec:
             # No .ssh mount here any more. It was an emptyDir, and that emptyDir
             # was what put this pod into CrashLoopBackOff: the kubelet creates an
             # emptyDir root:fsGroup — mode 2777, owner root — and the entrypoint
-            # runs `chmod 700 "$HOME/.ssh"` under `set -eu`. uid 1000 is not the
-            # owner, chmod fails with EPERM, and the container dies before sshd
-            # ever listens. `|| true` in the entrypoint would have stopped the
+            # ran `chmod 700 "$HOME/.ssh"` under `set -eu`. uid 1000 is not the
+            # owner, chmod failed with EPERM, and the container died before sshd
+            # ever listened. `|| true` in the entrypoint would have stopped the
             # crash but left the directory 2777, which sshd's StrictModes then
-            # rejects; the fix belongs in the spec. ~/.ssh now rides on the PVC,
-            # owned by uid 1000, so the entrypoint's chmod works.
+            # rejects; the fix belongs in the spec.
+            # Moving it onto the PVC stopped the crash but not the mode problem:
+            # fsGroup makes the volume group-writable, and a 0660 host key in
+            # ~/.ssh is exactly what StrictModes rejects — same rejection, one
+            # step later. So sshd's files left $HOME altogether: the entrypoint
+            # now writes them to /var/lib/cmux-ssh in the image layer, which no
+            # fsGroup reconciliation ever touches. The image bakes a
+            # /home/cmux/.ssh of its own, but the subPath mount masks it: any
+            # ~/.ssh visible in the container is a leftover from earlier
+            # entrypoint runs, and sshd ignores it either way.
             #
             # The old justification for the emptyDir ("nothing to persist, and a
             # PVC-backed one would duplicate the authorized key") was backward —
             # a PVC-backed ~/.ssh does mean the entrypoint's unguarded `>>`
             # appends the public key once per boot. Harmless to sshd, which takes
-            # the first matching line, and one line per restart. `sort -u
-            # ~/.ssh/authorized_keys` tidies it; the durable fix is a
-            # `grep -qxF ... || echo ...` guard in the image entrypoint.
+            # the first matching line, and one line per restart — and now moot,
+            # since each pod starts from a fresh image layer rather than an
+            # authorized_keys that outlived the last one.
             # Claude Code reads ~/.mcp.json as user-scoped MCP config, on top of
             # any .mcp.json in an opened project root. Mounted as a single file
             # (subPath) rather than seeded by the init container: a copy would
@@ -332,10 +350,13 @@ spec:
         # mounted at subPath: home (see volumeMounts) — the reason Claude Code
         # transcripts survive a pod replacement. No separate volume entry is
         # needed for it: one volume may be mounted at several paths in the same
-        # container. Nor is there an ssh emptyDir: ~/.ssh rides on the PVC like
-        # everything else under $HOME. The emptyDir was the crash — root-owned
-        # 2777, so the entrypoint's `chmod 700 "$HOME/.ssh"` failed under
-        # `set -eu` — and it was the only emptyDir left in this spec.
+        # container. Nor is there an ssh emptyDir: sshd's key material isn't
+        # mounted at all — the entrypoint writes it to /var/lib/cmux-ssh on the
+        # image's own filesystem, because on the PVC fsGroup leaves it
+        # group-writable and sshd's StrictModes rejects a group-readable host
+        # key. The emptyDir was the earlier crash — root-owned 2777, so the
+        # entrypoint's `chmod 700 "$HOME/.ssh"` failed under `set -eu` — and it
+        # was the only emptyDir left in this spec.
         # Projects just the one key, renamed: mcp.json -> .mcp.json.
         - name: mcp-config
           configMap:
