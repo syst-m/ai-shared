@@ -55,12 +55,12 @@ spec:
       # environment without a manual migration.
       initContainers:
         - name: seed-agent-config
-          # :v1.0.0 names a specific published version rather than a moving
+          # :v1.0.2 names a specific published version rather than a moving
           # target; IfNotPresent is correct because a versioned tag is immutable.
           # Dockerfile.cmux's `ARG IMAGE_VERSION` is the source of truth — bump
           # there, then here, so the init container and the main container never
           # mix versions.
-          image: 10.10.111.134:5000/ade-sandbox/cmux:v1.0.0
+          image: 10.10.111.134:5000/ade-sandbox/cmux:v1.0.2
           imagePullPolicy: IfNotPresent
           command: ["bash", "-c"]
           args:
@@ -108,10 +108,10 @@ spec:
               subPath: home
       containers:
         - name: cmux
-          # :v1.0.0 names a specific published version rather than a moving
+          # :v1.0.2 names a specific published version rather than a moving
           # target; IfNotPresent is correct because a versioned tag is immutable.
           # Dockerfile.cmux's `ARG IMAGE_VERSION` is the source of truth.
-          image: 10.10.111.134:5000/ade-sandbox/cmux:v1.0.0
+          image: 10.10.111.134:5000/ade-sandbox/cmux:v1.0.2
           imagePullPolicy: IfNotPresent
           ports:
             - name: ssh
@@ -312,11 +312,17 @@ spec:
             periodSeconds: 30
             timeoutSeconds: 5
             failureThreshold: 3
-          # 4 cores / 16 GiB, requested == limited. CPU is quoted in millicores
+          # 4 cores / 24 GiB, requested == limited. CPU is quoted in millicores
           # (4000m = 4 cores); requests equal to limits means no burst above 4
-          # cores and a hard 16 GiB ceiling past which the container is OOM-killed
+          # cores and a hard 24 GiB ceiling past which the container is OOM-killed
           # — the old 500m/2Gi-with-2-CPU-burst shape was sized for an idle
           # terminal, not for running agent harnesses.
+          #
+          # 16 GiB (the Dec-17 sizing) OOMKilled on Dec 24 after ~15h of agent
+          # work; the killed instance left no per-process history, so the image
+          # now carries a memory watchdog that snapshots top-RSS consumers at
+          # 70% of the cgroup limit. um760-1 had the headroom for the raise:
+          # 13% memory used, 35% requested cluster-wide at bump time.
           #
           # Placement is free: the iscsi-ext4 PV carries no nodeAffinity, so the
           # scheduler is not pinned to a node. Applying these numbers moved the
@@ -326,10 +332,10 @@ spec:
           resources:
             requests:
               cpu: 4000m
-              memory: 16Gi
+              memory: 24Gi
             limits:
               cpu: 4000m
-              memory: 16Gi
+              memory: 24Gi
           # Snapshot the agent state onto the PVC before the pod goes away.
           # preStop runs *before* SIGTERM, so the cmux server is still alive when
           # it enumerates terminals — and it is the only moment the workspace

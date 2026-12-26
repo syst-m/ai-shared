@@ -28,7 +28,7 @@
 #
 # Base: Ubuntu 24.04 (noble) — ships Python 3.12 in main.
 #
-# Image version: v1.0.0 — declared by `ARG IMAGE_VERSION` in the runtime stage
+# Image version: v1.0.2 — declared by `ARG IMAGE_VERSION` in the runtime stage
 # below rather than invented by the build command, and kept in lockstep with
 # Dockerfile.orca.
 
@@ -241,7 +241,7 @@ FROM ${BASE_IMAGE} AS runtime
 # the ARGs below: those version a dependency inside the image, this versions the
 # artifact. Kept in lockstep with Dockerfile.orca's — the two images are one
 # shared, jointly-pinned sandbox pair, so they carry one shared version.
-ARG IMAGE_VERSION=v1.0.0
+ARG IMAGE_VERSION=v1.0.2
 # Git SHA of the source tree this image was built from, supplied at build time
 # via --build-arg. Empty when the tree was dirty at build time.
 ARG IMAGE_REVISION=
@@ -359,6 +359,107 @@ if [ "$#" -gt 0 ]; then
   exec "$@"
 fi
 
+# Memory watchdog. On 2026-12-24 cmux-dev-0 was OOMKilled at its 16Gi cgroup
+# limit after ~15h, and the kill took the evidence with it: the container
+# instance was gone and the k8s events had expired, so there was no way to
+# recover which process had eaten the memory. This sampler runs in the
+# background from now on, in every normal mode (both branches below exec away,
+# and the backgrounded child simply follows the exec'd process), so the *next*
+# high-memory event leaves a named culprit behind. It reads the cgroup v2
+# memory counters (verified present in the running container) once a minute
+# and, once usage passes 70% of the limit, drops a timestamped snapshot into
+# $HOME — which in the pod is the workspace PVC, so snapshots survive
+# container restarts. Idle cost is one sleep plus two small file reads per
+# minute. Snapshots at 70–90% are rate-limited to one per 5 minutes so a slow
+# climb can't grow the log unboundedly; above 90% the limit is bypassed,
+# because the final climb to the kill is exactly the window that matters for
+# attribution. The log itself is owner-only (its ps args can capture users'
+# own tokens verbatim) and trimmed to the newest 512KB once it passes 1MB,
+# since it persists across restarts on the PVC. Every step is guarded because
+# this runs under `set -eu` in dash: a missing counter, an unexpected value,
+# or a full/readonly PVC must skip a sample or a write — never take the
+# sampler, or the entrypoint, down with it.
+(
+  wd_log="${HOME:-/home/cmux}/.memory-watchdog.log"
+  # Owner-only from creation: the ps snapshot below captures command lines
+  # verbatim, and the container umask (0022) would leave it world-readable on
+  # the PVC. Same owner-only convention as the sshd_config below.
+  umask 077
+  touch "$wd_log" 2>/dev/null || exit 0
+  # One startup line, so a watchdog that never snapshots is diagnosable
+  # instead of indistinguishable from "no pressure ever": the realistic
+  # silent failure is memory.max reading "max" (unlimited — Docker Desktop
+  # VMs), where every sample is skipped and an empty log would look
+  # identical to a quiet box.
+  wd_max0=$(cat /sys/fs/cgroup/memory.max 2>/dev/null) || wd_max0='?'
+  wd_cur0=$(cat /sys/fs/cgroup/memory.current 2>/dev/null) || wd_cur0='?'
+  printf 'watchdog start: max=%s cur=%s\n' "$wd_max0" "$wd_cur0" \
+    >> "$wd_log" 2>/dev/null || :
+  # Humanize bytes with awk (not numfmt — that may be absent in a minimal
+  # image; awk is always here). Caller falls back to raw bytes on failure.
+  wd_human() {
+    awk -v b="$1" 'BEGIN{split("B KiB MiB GiB TiB",u," ");i=1;while(b>=1024&&i<5){b/=1024;i++}printf (i==1)?"%d %s":"%.1f %s",b,u[i]}'
+  }
+  # Bound the log: trim at ~1MB, keep the newest 512KB. Written through a
+  # temp file back into the log (not mv'd over it) so the 0600 mode and the
+  # inode the volume holds stay put. Every step non-fatal — rotation must
+  # never kill the sampler.
+  wd_trim() {
+    wd_size=$(wc -c < "$wd_log" 2>/dev/null) || return 0
+    [ "$wd_size" -gt 1048576 ] 2>/dev/null || return 0
+    wd_tmp="${wd_log}.trim.$$"
+    tail -c 524288 "$wd_log" > "$wd_tmp" 2>/dev/null || :
+    if [ -s "$wd_tmp" ]; then
+      cat "$wd_tmp" > "$wd_log" 2>/dev/null || :
+    fi
+    rm -f "$wd_tmp" 2>/dev/null || :
+    return 0
+  }
+  wd_last=0
+  while :; do
+    # A persistently failing sleep (e.g. fork EAGAIN under PID exhaustion,
+    # which self-amplifies during a memory crisis) must not turn `|| continue`
+    # into a tight spin. Two failures in a row is a doomed box.
+    sleep 60 || sleep 5
+    wd_cur=$(cat /sys/fs/cgroup/memory.current 2>/dev/null) || continue
+    wd_max=$(cat /sys/fs/cgroup/memory.max 2>/dev/null) || continue
+    # Digit-only guards. "max" means unlimited (nothing to watch), 0 would be
+    # a division by zero, and any other non-numeric garbage would make the
+    # arithmetic below fail and dash would abort the whole loop under `set -e`.
+    case "$wd_cur" in ''|*[!0-9]*) continue ;; esac
+    case "$wd_max" in max|''|*[!0-9]*|0) continue ;; esac
+    wd_pct=$(( wd_cur * 100 / wd_max ))
+    [ "$wd_pct" -ge 70 ] || continue
+    wd_now=$(date +%s) || continue
+    # Rate-limit at 70–90% so a slow climb can't grow the log unboundedly,
+    # but snapshot every minute above 90%: the last 5 minutes before the kill
+    # are the window that matters for attribution.
+    if [ "$wd_pct" -lt 90 ]; then
+      [ $(( wd_now - wd_last )) -ge 300 ] || continue
+    fi
+    wd_cur_h=$(wd_human "$wd_cur") || wd_cur_h="$wd_cur B"
+    wd_max_h=$(wd_human "$wd_max") || wd_max_h="$wd_max B"
+    # The whole group ends in `|| :`: under dash `set -e` a failed printf
+    # (PVC full or remounted read-only — the log lives on that same volume)
+    # would otherwise kill the watchdog permanently and silently.
+    #
+    # memory.stat/events/peak join the ps snapshot because memory.current
+    # counts page cache but ps RSS only accounts for anon — a page-cache-
+    # filling build can trip the threshold with an innocent-looking top-20.
+    # The stat lines say which it was; events shows whether oom_kill has
+    # fired even when the container survived; peak is the high-water mark.
+    {
+      printf '=== %s memory %s%% (%s / %s) ===\n' \
+        "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$wd_pct" "$wd_cur_h" "$wd_max_h"
+      ps -eo pid,rss,etime,args --sort=-rss | head -21
+      head -20 /sys/fs/cgroup/memory.stat
+      cat /sys/fs/cgroup/memory.events /sys/fs/cgroup/memory.peak
+    } >> "$wd_log" 2>/dev/null || :
+    wd_last=$wd_now
+    wd_trim || :
+  done
+) &
+
 # Mode 2: WebSocket PTY transport (cloud-image path; lease written by backend).
 if [ -n "${CMUX_WS_LEASE_FILE:-}" ]; then
   exec cmuxd-remote serve --ws \
@@ -446,6 +547,16 @@ PermitRootLogin no
 PasswordAuthentication no
 PubkeyAuthentication yes
 UsePAM no
+# Server-side keepalive. Without it a client that vanishes without a FIN/RST
+# (Mac sleep, a network switch dropping the path, a torn-down NAT mapping) is
+# never noticed: sshd sits waiting on a dead socket forever, and so does any
+# child it already spawned -- notably the gzip -dc behind the cmux-tui binary
+# upload, which blocks on stdin that will never arrive. Half-open sessions then
+# accumulate until the container runs out of processes or memory.
+# 30s between probes, 3 missed: a dead peer is reaped in ~90s.
+ClientAliveInterval 30
+ClientAliveCountMax 3
+TCPKeepAlive yes
 PrintMotd no
 AcceptEnv LANG LC_*
 SetEnv ${setenv}

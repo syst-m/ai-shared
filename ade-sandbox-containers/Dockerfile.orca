@@ -31,7 +31,7 @@
 #   - For full reproducibility, replace image tags below with digests
 #     (docker buildx imagetools inspect <image> -> repo@sha256:...).
 #
-# Image version: v1.0.0 — declared by `ARG IMAGE_VERSION` in the runtime stage
+# Image version: v1.0.2 — declared by `ARG IMAGE_VERSION` in the runtime stage
 # below rather than invented by the build command, and kept in lockstep with
 # Dockerfile.cmux.
 
@@ -249,7 +249,7 @@ FROM ${BASE_IMAGE} AS runtime
 # the ARGs below: those version a dependency inside the image, this versions the
 # artifact. Kept in lockstep with Dockerfile.cmux's — the two images are one
 # shared, jointly-pinned sandbox pair, so they carry one shared version.
-ARG IMAGE_VERSION=v1.0.0
+ARG IMAGE_VERSION=v1.0.2
 # Git SHA of the source tree this image was built from, supplied at build time
 # via --build-arg. Empty when the tree was dirty at build time.
 ARG IMAGE_REVISION=
