@@ -22,16 +22,33 @@
 # disk": there is nothing to recreate, so the only repair is garbage
 # collection — unlink the sockets no live carrier claims.
 #
+# The badge lies in both directions, and only one direction is safe to
+# ignore. Health has three states, and the badge is the whole story in one of
+# them:
+#
+#   healthy  [ssh:connected] + a carrier with an ssh child — the tunnel works;
+#   phantom  [ssh:connected] + no carrier at all — the badge is wrong about
+#            liveness, so liveness is judged by the carrier, never the badge;
+#   errored  [ssh:error] — the in-pod remote daemon died (every pod rollout
+#            does this) while the tunnel's ssh child limped on. The carrier
+#            count is the signal that lies here: an errored workspace with a
+#            live carrier looks exactly like a healthy one.
+#
+# Trusting the badge only where it says "error" is what fixes the state a pod
+# rollout left behind on 2026-12-23: the carrier count read "already
+# connected", the errored workspace was never closed, and every re-run
+# re-reported the same dead workspace until the user closed it by hand.
+#
 # So the script does, in order: resolve the cmux binary; confirm the pod and
 # the port; verify key auth over the exact path cmux uses (a plain BatchMode
 # ssh, NOT `kubectl exec` — sshd builds a session env from a whitelist +
 # SetEnv, so exec proves nothing about what an SSH-launched shell sees);
-# reap dead same-name workspaces judged by their carrier process, never by
-# the badge — and close nothing at all when the destination already sits
-# behind a healthy carrier; kill zombie carriers and GC the sockets they
-# abandoned; attach; and verify the new carrier has an ssh child. Idempotent
-# — safe to re-run — and --dry-run prints every decision without mutating
-# anything.
+# reap dead same-name workspaces — phantoms by carrier process, errored ones
+# by badge, the errored pass running even while carriers count as live — and
+# close nothing at all when the destination sits behind a healthy carrier
+# alone; kill zombie carriers and GC the sockets they abandoned; attach; and
+# verify the new carrier has an ssh child. Idempotent — safe to re-run — and
+# --dry-run prints every decision without mutating anything.
 #
 # --RESUME
 # --------
@@ -547,101 +564,53 @@ scan_carriers() {
   done
 }
 
-# --- 5. reap dead workspaces for this destination ---------------------------
-# `cmux workspace list` lines look like:
-#   * workspace:1000050001  Commit and push to main  [selected]
-#     workspace:1000050016  cmux-dev (k8s)  [ssh:connected]
-# Liveness comes from the carrier behind the workspace, NOT from the badge —
-# a phantom reports [ssh:connected] with nothing behind it.
+# How many of those carriers are healthy AND carry this destination's argv.
+# Called after every scan_carriers: once up front, and again after the
+# errored-workspace pass in step 5 closes one and its carrier starts dying.
+# Sets the global LIVE_FOR_DEST.
+count_live_for_dest() {
+  local entry e
+  LIVE_FOR_DEST=0
+  for entry in ${car_live_entries[@]+"${car_live_entries[@]}"}; do
+    e="${entry#*:}"; e="${e#*:}"        # drop pid: and cp: -> "destflag:childpid"
+    if [ "${e%%:*}" = "1" ]; then
+      LIVE_FOR_DEST=$((LIVE_FOR_DEST + 1))
+    fi
+  done
+}
 
-ws_listing=$("$CMUX" workspace list 2>/dev/null || true)
-
-ws_refs=()
-while IFS= read -r line; do
-  case "$line" in
-    *"workspace:"*) ;;
-    *) continue ;;
-  esac
-  t="${line#"${line%%[![:space:]]*}"}"
-  # The selected workspace carries a `* ` marker before its ref; without
-  # stripping it the "ref" is `*` and nothing under NAME ever matches.
-  t="${t#\*}"; t="${t#"${t%%[![:space:]]*}"}"
-  ref="${t%% *}"
-  t="${t#"$ref"}"
-  name=$(printf '%s\n' "$t" | sed -E 's/^ +//; s/ *\[[^]]*\] *$//; s/ +$//')
-  if [ "$name" = "$NAME" ]; then
-    ws_refs+=("$ref")
+# Kill the zombie carriers of THIS destination — childless carriers whose
+# workspace is gone. Scoped by destflag: a childless carrier for another host
+# is another sandbox's, not ours to reap. Sets ZOMBIES_KILLED, and waits the
+# beat they need to actually die so a following scan sees the new state.
+# Called from step 6 and from the errored pass in step 5 (which can exit
+# before step 6 ever runs).
+reap_zombie_carriers() {
+  local entry zpid z zdest
+  ZOMBIES_KILLED=0
+  for entry in ${car_zombies[@]+"${car_zombies[@]}"}; do
+    zpid="${entry%%:*}"; z="${entry#*:}"; zdest="${z%%:*}"
+    [ "$zdest" = "1" ] || continue
+    ZOMBIES_KILLED=$((ZOMBIES_KILLED + 1))
+    if [ "$DRY_RUN" -eq 1 ]; then
+      printf 'DRY: kill -TERM %s   (zombie carrier: cmux-tui remote ssh, no ssh child)\n' "$zpid"
+    else
+      kill -TERM "$zpid" 2>/dev/null || true
+    fi
+  done
+  if [ "$DRY_RUN" -eq 0 ] && [ "$ZOMBIES_KILLED" -gt 0 ]; then
+    sleep 1
   fi
-done <<< "$ws_listing"
-ws_count=${#ws_refs[@]}
+}
 
-scan_carriers
-live_for_dest=0
-for entry in ${car_live_entries[@]+"${car_live_entries[@]}"}; do
-  e="${entry#*:}"; e="${e#*:}"        # drop pid: and cp: -> "destflag:childpid"
-  if [ "${e%%:*}" = "1" ]; then
-    live_for_dest=$((live_for_dest + 1))
-  fi
-done
-
-# If at least one carrier for this destination is healthy, the tunnel is up.
-# A carrier's argv carries no workspace ref, and `workspace list` order is NOT
-# creation order, so no listed ref can be attributed to the live carrier —
-# "keep one, close the rest" can close the working tunnel and keep the
-# phantom. So: close NOTHING and exit; the destination is already connected.
-# Reap only when the destination has zero healthy carriers — then every
-# workspace under NAME is a phantom, and all of them are closed.
-if [ "$live_for_dest" -ge 1 ]; then
-  report "already connected ($live_for_dest live carrier(s) for $DEST)"
-  printf 'already connected: %s live carrier(s) for %s — nothing reaped, not re-attached\n' "$live_for_dest" "$DEST"
-  # The most common --resume case: the tunnel outlived the pod restart, so the
-  # replay happens here rather than after an attach.
-  #
-  # `|| true` at all three call sites: the script is `set -euo pipefail`, and
-  # do_resume is a bare statement, so one bad jq inside it aborts the script
-  # *after* a successful reconnect and before print_summary — the reconnect
-  # would have succeeded and the summary would never print. The header promises
-  # resume is non-fatal; this is what makes that true rather than aspirational.
-  do_resume || true
-  print_summary
-  exit 0
-fi
-
-for (( i=0; i<ws_count; i++ )); do
-  ref="${ws_refs[i]}"
-  if [ "$DRY_RUN" -eq 1 ]; then
-    printf 'DRY: "%s" workspace close --workspace "%s"\n' "$CMUX" "$ref"
-    report "would close $ref"
-  else
-    "$CMUX" workspace close --workspace "$ref"
-    report "closed $ref"
-  fi
-done
-
-# --- 6. reap stale SSH control sockets --------------------------------------
-# Kill zombie carriers (no ssh child) with SIGTERM, then unlink every socket
-# under ~/.cmux/ssh/ that no live carrier claims. Never unlink a socket a
-# live carrier owns — the claimed set is built from live carriers' own argv.
-# Zombie kills are scoped to THIS destination: a childless carrier for
-# another host is another sandbox's, not ours to reap.
-
-zombies=0
-for entry in ${car_zombies[@]+"${car_zombies[@]}"}; do
-  zpid="${entry%%:*}"; e="${entry#*:}"; zdest="${e%%:*}"
-  [ "$zdest" = "1" ] || continue
-  zombies=$((zombies + 1))
-  if [ "$DRY_RUN" -eq 1 ]; then
-    printf 'DRY: kill -TERM %s   (zombie carrier: cmux-tui remote ssh, no ssh child)\n' "$zpid"
-  else
-    kill -TERM "$zpid" 2>/dev/null || true
-  fi
-done
-if [ "$DRY_RUN" -eq 0 ] && [ "$zombies" -gt 0 ]; then
-  sleep 1
-fi
-
-ssh_dir="$HOME/.cmux/ssh"
-if [ -d "$ssh_dir" ]; then
+# Unlink every socket under ~/.cmux/ssh/ that no live carrier claims. Never
+# unlink a socket a live carrier owns — the claimed set is car_live_cp, built
+# from the live carriers' own argv by the last scan_carriers. Same split as
+# above: also called from the errored pass in step 5.
+gc_control_sockets() {
+  local sock claimed j jn c base
+  ssh_dir="$HOME/.cmux/ssh"
+  [ -d "$ssh_dir" ] || return 0
   for sock in "$ssh_dir"/*; do
     [ -e "$sock" ] || continue
     claimed=0
@@ -664,7 +633,278 @@ if [ -d "$ssh_dir" ]; then
       fi
     fi
   done
+}
+
+# One `cmux workspace close`. Its stderr goes to a temp file rather than
+# /dev/null, because cmux's own error text is the only thing that says WHY a
+# close failed — a vanished ref, a second script instance holding it, a
+# workspace the app closed by hand. stdout still passes through. Sets
+# CLOSE_ERR to the first line of stderr and returns the close's own status;
+# both call sites read it through an `elif`, where set -e stands aside.
+cmux_close() {
+  local errf rc=0
+  errf=$(mktemp "${TMPDIR:-/tmp}/sandbox-reconnect-close.XXXXXX")
+  "$CMUX" workspace close --workspace "$1" 2>"$errf" || rc=$?
+  CLOSE_ERR=$(head -1 "$errf" 2>/dev/null | cut -c1-160)
+  rm -f "$errf"
+  return "$rc"
+}
+
+# --- 5. reap dead workspaces for this destination ---------------------------
+# `cmux workspace list` lines look like:
+#   * workspace:1000050001  Commit and push to main  [selected]
+#     workspace:1000050016  cmux-dev (k8s)  [ssh:connected]
+#     workspace:1000050017  cmux-dev (k8s)  [ssh:error]  [selected]
+#
+# Each matching workspace is kept twice — ref and badge — in parallel arrays,
+# bash 3.2 style (no associative arrays on the mac's /bin/bash). The badge is
+# the only signal for the third health state: [ssh:error]. Liveness, by
+# contrast, comes from the carrier behind the workspace and never from a
+# connected badge — a phantom reports [ssh:connected] with nothing behind it.
+# So the badge is believed in exactly one direction: it is trusted where it
+# says "error" and ignored where it says "connected".
+#
+# Note the trailing-badge strip below removes EVERY [..] group. Stripping only
+# the last one left "[ssh:error]" glued to the name on the selected row, and a
+# selected-and-errored workspace then never matched NAME at all.
+
+ws_listing=$("$CMUX" workspace list 2>/dev/null || true)
+
+ws_refs=()
+ws_badges=()     # same index as ws_refs: every trailing [..] group on the line
+ws_closed=()     # same index as ws_refs: "" or "1" once the ref has been closed
+
+while IFS= read -r line; do
+  case "$line" in
+    *"workspace:"*) ;;
+    *) continue ;;
+  esac
+  t="${line#"${line%%[![:space:]]*}"}"
+  # The selected workspace carries a `* ` marker before its ref; without
+  # stripping it the "ref" is `*` and nothing under NAME ever matches.
+  t="${t#\*}"; t="${t#"${t%%[![:space:]]*}"}"
+  ref="${t%% *}"
+  t="${t#"$ref"}"
+  # `|| true`: grep exits 1 on a line with no bracket group at all, and the
+  # script is `set -e`.
+  badge=$(printf '%s\n' "$t" | grep -oE '\[[^]]*\]' | tr '\n' ' ' \
+    | sed -E 's/ +/ /g; s/^ //; s/ $//' || true)
+  # Greedy over EVERY trailing bracket group, which is what lets a selected
+  # row match at all. The cost: a `--name` that itself ends in a bracket
+  # group ("cmux-dev [k8s]") can never match, because its own group is
+  # stripped along with the badges. Accepted — the badge groups are always
+  # the last tokens on the line, and the default NAME has no brackets.
+  name=$(printf '%s\n' "$t" | sed -E 's/^ +//; s/([[:space:]]*\[[^]]*\])+ *$//; s/ +$//')
+  if [ "$name" = "$NAME" ]; then
+    ws_refs+=("$ref")
+    ws_badges+=("$badge")
+    ws_closed+=("")
+  fi
+done <<< "$ws_listing"
+ws_count=${#ws_refs[@]}
+
+scan_carriers
+count_live_for_dest
+live_for_dest=$LIVE_FOR_DEST
+
+# Which of the matching workspaces carry an error badge. Counted up front so
+# the branch below can tell "healthy tunnel" from "healthy tunnel with an
+# errored sibling".
+errored_count=0
+for (( i=0; i<ws_count; i++ )); do
+  case "${ws_badges[i]}" in
+    *"ssh:error"*) errored_count=$((errored_count + 1)) ;;
+  esac
+done
+
+# If at least one carrier for this destination is healthy, the tunnel is up.
+# A carrier's argv carries no workspace ref, and `workspace list` order is NOT
+# creation order, so no listed ref can be attributed to the live carrier —
+# "keep one, close the rest" can close the working tunnel and keep the
+# phantom. So: close NOTHING and exit; the destination is already connected.
+# Reap only when the destination has zero healthy carriers — then every
+# workspace under NAME is dead in one way or another, and all of them are
+# closed. The exception is an [ssh:error] workspace sitting next to a live
+# carrier: its own badge says it is broken even though its carrier still
+# counts, so it is closed first and the decision re-made (below).
+if [ "$live_for_dest" -ge 1 ]; then
+  if [ "$errored_count" -eq 0 ]; then
+    report "already connected ($live_for_dest live carrier(s) for $DEST)"
+    printf 'already connected: %s live carrier(s) for %s — nothing reaped, not re-attached\n' "$live_for_dest" "$DEST"
+    # The most common --resume case: the tunnel outlived the pod restart, so the
+    # replay happens here rather than after an attach.
+    #
+    # `|| true` at all four call sites: the script is `set -euo pipefail`, and
+    # do_resume is a bare statement, so one bad jq inside it aborts the script
+    # *after* a successful reconnect and before print_summary — the reconnect
+    # would have succeeded and the summary would never print. The header promises
+    # resume is non-fatal; this is what makes that true rather than aspirational.
+    do_resume || true
+    print_summary
+    exit 0
+  else
+    # --- the errored pass ---------------------------------------------------
+    # A pod rollout killed the in-pod remote daemon; the Mac-side workspace
+    # went to [ssh:error] while its carrier's ssh child was still alive. The
+    # count above called that "already connected" and exited, so the dead
+    # workspace survived every re-run. Close the errored ones now.
+    printf 'note: %s live carrier(s) for %s, but %s errored workspace(s) under "%s" — closing them first\n' \
+      "$live_for_dest" "$DEST" "$errored_count" "$NAME"
+    report "$live_for_dest live carrier(s) for $DEST with $errored_count errored workspace(s) — closing the errored one(s) first"
+    for (( i=0; i<ws_count; i++ )); do
+      case "${ws_badges[i]}" in
+        *"ssh:error"*) ;;
+        *) continue ;;
+      esac
+      ref="${ws_refs[i]}"
+      # `elif` rather than a bare call: the script is `set -e`, and a close
+      # that fails — a second script instance, or a close by hand in the app
+      # between the listing above and here — would otherwise abort silently.
+      # An abort here is the worst place for one: it lands between the close
+      # and the reap block, so the orphaned carrier is never reaped and the
+      # summary never flushes. A failed close is reported and left unmarked
+      # so the pass below can retry it — but only if its carrier was already
+      # dead. If the failed close's carrier is still alive it keeps counting
+      # as live, the recount below finds a survivor, and the script exits
+      # "still connected" before close-remaining ever runs; the retry is then
+      # left to the next full run. Converges either way, which is why the
+      # failure is worth reporting rather than dying on.
+      if [ "$DRY_RUN" -eq 1 ]; then
+        printf 'DRY: "%s" workspace close --workspace "%s"   (errored workspace: [ssh:error] badge)\n' "$CMUX" "$ref"
+        report "would close $ref (errored workspace: [ssh:error] badge)"
+        ws_closed[i]=1
+      elif cmux_close "$ref"; then
+        report "closed $ref (errored workspace: [ssh:error] badge)"
+        ws_closed[i]=1
+      else
+        report "close $ref FAILED (errored workspace): ${CLOSE_ERR:-cmux gave no error text}"
+        printf 'warning: "%s" workspace close %s failed: %s\n' \
+          "$CMUX" "$ref" "${CLOSE_ERR:-cmux gave no error text}" >&2
+      fi
+    done
+
+    if [ "$DRY_RUN" -eq 1 ]; then
+      # Nothing was killed, so no carrier is on its way out and the live
+      # count cannot fall — a re-scan would only re-report the pre-close
+      # state. But the close takes away at most one carrier per errored
+      # workspace, so `live_for_dest > errored_count` proves a healthy
+      # carrier must survive it: the real run then closes the errored one,
+      # reaps the orphan and exits "still connected", attaching nothing. The
+      # dry run has to stop at the same place rather than promise a
+      # close-remaining and an attach it would never make.
+      #
+      # `do_resume || true`, like the other three exits: under --dry-run the
+      # replay only prints the DRY: lines it would run (the manifest fetch is
+      # a read), so the dry run shows the same decisions the real one makes.
+      if [ "$live_for_dest" -gt "$errored_count" ]; then
+        printf 'note: dry run — %s live carrier(s) but only %s errored workspace(s): a healthy carrier must survive the close, so the real run would stop at "still connected" and attach nothing\n' \
+          "$live_for_dest" "$errored_count"
+        report "dry run: $live_for_dest live carrier(s) vs $errored_count errored workspace(s) — a healthy carrier must survive the close, so the real run would stop at 'still connected' and attach nothing"
+        reap_zombie_carriers
+        gc_control_sockets
+        do_resume || true
+        print_summary
+        exit 0
+      fi
+      # Not proven that every live carrier belongs to an errored workspace —
+      # an errored workspace whose carrier was already dead contributes to
+      # errored_count and nothing else — but the close can only take away one
+      # carrier per errored workspace, so it may well leave none behind. Fall
+      # through and show the path the real run takes then.
+      printf 'note: dry run — the errored workspace(s) above stay connected until the real run\n'
+    else
+      # The closed workspace's carrier dies asynchronously: its ssh child
+      # exits first, leaving the carrier a zombie. Give it three short beats
+      # to get there, stopping as soon as a scan finds no *more* dying
+      # carriers than the previous one. The `dying -gt 0` guard matters: a
+      # 0 -> 0 transition means nothing has died *yet*, not that everything
+      # has died — in the incident state the limping ssh child can outlive
+      # two seconds easily. Breaking on that would reap nothing and let the
+      # still-live carrier below be counted as healthy: the original bug,
+      # one level up.
+      dying_seen=-1
+      for (( attempt=1; attempt<=3; attempt++ )); do
+        sleep 1
+        scan_carriers
+        dying=0
+        for entry in ${car_zombies[@]+"${car_zombies[@]}"}; do
+          z="${entry#*:}"; z="${z%%:*}"          # entry is pid:destflag:cp
+          [ "$z" = "1" ] || continue
+          dying=$((dying + 1))
+        done
+        [ "$dying" -eq "$dying_seen" ] && [ "$dying" -gt 0 ] && break
+        dying_seen=$dying
+      done
+
+      # The close just orphaned a carrier. Reap it and the socket it abandoned
+      # *here*: the healthy branch below exits before step 6 ever runs.
+      reap_zombie_carriers
+      gc_control_sockets
+
+      scan_carriers
+      count_live_for_dest
+      live_for_dest=$LIVE_FOR_DEST
+      if [ "$live_for_dest" -ge 1 ]; then
+        # A healthy same-named workspace with a live carrier still holds the
+        # destination. The errored one was the only casualty — re-attaching
+        # would stack a second workspace on top of a working tunnel.
+        #
+        # Caveat on the count: if an errored workspace's close FAILED above,
+        # its carrier still has its ssh child and is counted here as healthy.
+        # One carrier too many, in the harmless direction — the tunnel it
+        # holds is real either way, and the summary already says the close
+        # failed. Not worth an extra attribution pass.
+        report "errored workspace closed; $ZOMBIES_KILLED zombie carrier(s) reaped; $live_for_dest healthy carrier(s) for $DEST remain — not re-attached"
+        printf 'still connected: %s live carrier(s) for %s after the errored workspace was closed — not re-attached\n' \
+          "$live_for_dest" "$DEST"
+        do_resume || true
+        print_summary
+        exit 0
+      fi
+      # Zero live carriers left: every remaining workspace under NAME is dead,
+      # so fall through to the normal close-remaining-then-attach path. Step 6
+      # reaps and GCs again over the fresh lists above — a no-op for the
+      # carriers already dealt with here.
+      printf 'note: no healthy carrier left for %s — re-attaching\n' "$DEST"
+    fi
+  fi
 fi
+
+for (( i=0; i<ws_count; i++ )); do
+  # Skip the ref(s) the errored pass above already closed.
+  if [ "${ws_closed[i]}" = "1" ]; then
+    continue
+  fi
+  ref="${ws_refs[i]}"
+  # Same set -e guard as the errored pass: a close that fails is reported,
+  # not fatal. Nothing retries it here — this is the last pass — so the
+  # summary is the record that the workspace is still open.
+  if [ "$DRY_RUN" -eq 1 ]; then
+    printf 'DRY: "%s" workspace close --workspace "%s"\n' "$CMUX" "$ref"
+    report "would close $ref"
+  elif cmux_close "$ref"; then
+    ws_closed[i]=1
+    report "closed $ref"
+  else
+    report "close $ref FAILED: ${CLOSE_ERR:-cmux gave no error text}"
+    printf 'warning: "%s" workspace close %s failed: %s\n' \
+      "$CMUX" "$ref" "${CLOSE_ERR:-cmux gave no error text}" >&2
+  fi
+done
+
+# --- 6. reap stale SSH control sockets --------------------------------------
+# Kill zombie carriers (no ssh child) with SIGTERM, then unlink every socket
+# under ~/.cmux/ssh/ that no live carrier claims. Never unlink a socket a
+# live carrier owns — the claimed set is built from live carriers' own argv.
+# Zombie kills are scoped to THIS destination: a childless carrier for
+# another host is another sandbox's, not ours to reap.
+#
+# Both halves live in functions above because step 5's errored pass can exit
+# from inside the "still connected" branch, before this point is reached —
+# the carrier it just orphaned must be reaped there or not at all.
+
+reap_zombie_carriers
+gc_control_sockets
 
 # --- 7. attach ---------------------------------------------------------------
 

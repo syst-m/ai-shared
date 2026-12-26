@@ -38,6 +38,12 @@ k8s/
                            # ssh control sockets, then attaches; --resume replays
                            # the snapshot the pod left on its way out
                            # (supersedes the manual cmux-sandbox-connect procedure)
+  test-sandbox-reconnect.sh # PATH-shim regression test for the script above:
+                           # fake cmux/ssh/kubectl/nc plus real carrier processes
+                           # stand in for the whole machine, and the six scenarios
+                           # cover healthy, phantom and [ssh:error] workspaces,
+                           # live and under --dry-run
+                           # (./test-sandbox-reconnect.sh, no args, ~23s)
   create-agent-secret.sh   # builds ade-agent-keys from ~/.zshrc + `gh auth token`
   create-host-key-secret.sh # builds cmux-ssh-host-key (stable sshd host keypair)
   sync-claude-config.sh    # regenerates claude-config.yaml from the laptop's ~/.claude
@@ -401,7 +407,8 @@ it) are each reported and skipped, never a `die()`.
 ```sh
 # cmux: from the macOS app (or scripted — k8s/sandbox-reconnect.sh does the
 # full reconnect: pod/port checks, host-key and key-auth verification, phantom
-# workspace + stale ssh control socket reaping, attach, verify)
+# workspace + [ssh:error] workspace + stale ssh control socket reaping, attach,
+# verify)
 k8s/sandbox-reconnect.sh            # or: cmux ssh -p 2222 cmux@10.10.111.139
 
 # after a pod was replaced and you want its terminals back: replay the
