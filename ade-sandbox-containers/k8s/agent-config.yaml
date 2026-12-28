@@ -81,14 +81,30 @@ data:
       "autoCompactEnabled": true
     }
 
-  # MCP servers for Claude Code, mirroring ~/.mcp.json on the laptop. Claude
-  # Code reads ~/.mcp.json as user-scoped MCP config, on top of any .mcp.json
-  # in an opened project root, so the sandbox gets the same four servers
-  # wherever it opens a repo.
+  # MCP servers for Claude Code, mirroring ~/.mcp.json on the laptop — which
+  # now also carries the container copy of halogen-npu. Claude Code reads
+  # ~/.mcp.json as user-scoped MCP config, on top of any .mcp.json in an
+  # opened project root, so the sandbox gets the same five servers wherever
+  # it opens a repo.
   #
-  # Both launch commands exist in the images: `npx` from the pinned Node tree
-  # (/opt/node/bin) and `uvx` from the pinned uv binary. The servers download
-  # on first use, so a fresh pod pays a one-time npx/uvx fetch on first call.
+  # The first four launch commands exist in the images: `npx` from the pinned
+  # Node tree (/opt/node/bin) and `uvx` from the pinned uv binary. Those
+  # servers download on first use, so a fresh pod pays a one-time npx/uvx
+  # fetch on first call.
+  #
+  # halogen-npu is the exception: a stdlib-only python server (no download),
+  # but it lives at /home/cmux/.local/bin/halogen-npu-mcp.py, which the image
+  # does NOT carry. tools/deploy-halogen-npu-mcp.sh copies it into every pod
+  # (and the laptop) and splices this same key into the live ConfigMap — keep
+  # the two in sync when editing either. Its contracts defend the gateway's
+  # quirks (see the server header). The gateway key is NOT here and NOT in
+  # ade-agent-env: it arrives in the pod's environment from the ade-agent-keys
+  # Secret (cmux-statefulset.yaml secretKeyRef, built by
+  # create-agent-secret.sh), and the MCP subprocess inherits it from the
+  # claude process. The gateway URL is PINNED in the entry's env
+  # (HALOGEN_NPU_BASE_URL) rather than inherited from ANTHROPIC_BASE_URL —
+  # explicit beats inherited; SetEnv happens to deliver the right URL today,
+  # and the pin means it keeps working if that changes.
   mcp.json: |
     {
       "mcpServers": {
@@ -107,6 +123,11 @@ data:
         "mcp-compass": {
           "command": "npx",
           "args": ["-y", "@liuyoshio/mcp-compass"]
+        },
+        "halogen-npu": {
+          "command": "python3",
+          "args": ["/home/cmux/.local/bin/halogen-npu-mcp.py"],
+          "env": {"HALOGEN_NPU_BASE_URL": "https://ai.systm.icu"}
         }
       }
     }
